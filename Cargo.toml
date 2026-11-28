@@ -1,0 +1,86 @@
+[package]
+name = "filemanager"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.105"
+arboard = "3"
+russh = { version = "0.65", default-features = false, features = ["ring"] }
+russh-sftp = "4"
+rustls-native-certs = "0.8"
+suppaftp = { version = "13", default-features = false, features = ["rustls-ring"] }
+tokio = { version = "1", features = ["rt", "net", "io-util", "time", "sync"] }
+dirs = "7.0.0"
+flate2 = "1.1.11"
+futures = { version = "0.3", features = ["executor"] }
+globset = "0.4"
+jiff = "1"
+notify = "8"
+open = "5.4.5"
+png = "0.18"
+regex = "1"
+resvg = { version = "0.46", default-features = false }
+rodio = { version = "0.23.0", default-features = false, features = ["playback", "flac", "mp3", "mp4", "vorbis", "wav"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sevenz-rust2 = "0.27.0"
+sha2 = "0.10"
+tar = "0.4.46"
+trash = "5.4.0"
+walkdir = "2.5.1"
+windows-reactor = "0.100"
+zip = { version = "9", default-features = false, features = ["deflate"] }
+unrar = "0.5.8"
+
+[target."cfg(target_os = \"macos\")".dependencies]
+objc2-foundation = { version = "0.3", features = [
+    "NSError",
+    "NSFileManager",
+    "NSString",
+    "NSURL",
+] }
+
+[target."cfg(unix)".dependencies]
+libc = "0.2"
+
+[target."cfg(windows)".dependencies]
+windows = { version = "0.62", features = [
+    "Win32_System_Com",
+    "Win32_System_Ole",
+    "Win32_UI_Accessibility",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Data_Pdf",
+    "Foundation",
+    "Graphics_Imaging",
+    "Storage",
+    "Storage_FileProperties",
+    "Storage_Streams",
+    "Win32_System_WinRT",
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_UI_WindowsAndMessaging",
+] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Storage_FileSystem",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_System_Threading",
+    "Win32_UI_HiDpi",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_Registry",
+    "Win32_UI_Shell",
+    "Win32_NetworkManagement_WNet",
+    "Win32_Security_Credentials",
+] }
+
+[build-dependencies]
+windows-reactor-setup = "0.100"
