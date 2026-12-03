@@ -92,10 +92,6 @@ impl FileManager {
     }
 
     pub(super) fn start_search(&mut self, context: &ComponentContext<Self>) {
-        if fs::is_home_page(&self.current) {
-            self.error = Some("Open a folder or a drive to search it".into());
-            return;
-        }
         let text = self.filter.clone();
         let query = match Query::parse(&text) {
             Ok(query) => query,
@@ -116,7 +112,16 @@ impl FileManager {
         let (mut sender, batches) = channel(4);
         let cancelled = Arc::new(AtomicBool::new(false));
         let flag = cancelled.clone();
-        let root = self.current.clone();
+        // From the start page, every local fixed drive is searched.
+        let roots = if fs::is_home_page(&self.current) {
+            self.drives
+                .iter()
+                .filter(|drive| crate::undo::has_recycle_bin(drive))
+                .cloned()
+                .collect()
+        } else {
+            vec![self.current.clone()]
+        };
         // The thread owns a copy of the library, so `tag:` words can be answered.
         let library = self.library.clone();
         let tags = move |path: &Path, tag: &str| {
@@ -125,11 +130,26 @@ impl FileManager {
                 .iter()
                 .any(|known| known.eq_ignore_ascii_case(tag))
         };
+        // The index answers when it fully covers the searched folders.
+        let indexed = self
+            .index
+            .as_ref()
+            .is_some_and(|index| crate::index::query::covered(&roots, &index.ready_roots()));
         // A thread of its own: walking a large tree takes long.
         std::thread::spawn(move || {
-            search::run_with_tags(&root, &query, limits, &flag, &tags, |batch| {
+            let sent = std::cell::Cell::new(false);
+            let mut send = |batch: Vec<search::Hit>| {
+                sent.set(true);
                 futures::executor::block_on(sender.send(batch)).ok();
-            });
+            };
+            let failed = indexed
+                && crate::index::query::search(&roots, &query, limits, &flag, &tags, &mut send)
+                    .is_err();
+            // A live search after partial index results would list them twice.
+            let answered = indexed && (!failed || sent.get());
+            if !answered {
+                search::run_with_tags(&roots, &query, limits, &flag, &tags, send);
+            }
         });
         // Replaces any folder load or earlier search.
         self.generation += 1;

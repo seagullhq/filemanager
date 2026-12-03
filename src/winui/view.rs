@@ -232,7 +232,7 @@ impl FileManager {
     fn files_page(&self, context: &Context) -> View {
         let settings = self.store.get();
         let palette = self.palette();
-        let home = fs::is_home_page(&self.current);
+        let home = self.drives_shown();
         let sidebar = if settings.show_sidebar {
             f64::from(settings.sidebar_width.clamp(140, 400))
         } else {
@@ -574,7 +574,7 @@ impl FileManager {
 
     fn navigation(&self, context: &Context, palette: &Palette) -> View {
         let folder = !fs::is_home_page(&self.current);
-        let search = if folder && !self.filter.trim().is_empty() {
+        let search = if !self.filter.trim().is_empty() {
             tool(
                 context,
                 palette,

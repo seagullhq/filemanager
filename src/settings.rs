@@ -126,6 +126,10 @@ pub struct Settings {
     pub search_hidden: bool,
     /// Search skips .git, node_modules, target and system folders.
     pub search_skip_common: bool,
+    /// Keep an index of folders for instant search.
+    pub index_enabled: bool,
+    /// Folders kept in the search index.
+    pub indexed_roots: Vec<PathBuf>,
     pub auto_refresh: bool,
     pub auto_folder_sizes: bool,
     pub terminal: TerminalChoice,
@@ -215,6 +219,8 @@ impl Default for Settings {
             filter_match: FilterMatch::Anywhere,
             search_hidden: false,
             search_skip_common: true,
+            index_enabled: false,
+            indexed_roots: Vec::new(),
             auto_refresh: true,
             auto_folder_sizes: false,
             terminal: TerminalChoice::Automatic,
@@ -283,6 +289,7 @@ impl Settings {
         self.open_tabs = kept.open_tabs;
         self.custom_folder = kept.custom_folder;
         self.window_size = kept.window_size;
+        self.indexed_roots = kept.indexed_roots;
     }
 
     /// Puts a visited folder at the front of the recent ones, if they are kept.

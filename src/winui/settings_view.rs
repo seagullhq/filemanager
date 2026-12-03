@@ -144,7 +144,7 @@ const COLUMNS: [Switch; 7] = [
     switch("Folders first", |s| &mut s.folders_first),
 ];
 
-const OPERATIONS: [Switch; 5] = [
+const OPERATIONS: [Switch; 6] = [
     risky(
         "Confirm before moving to trash",
         |s| &mut s.confirm_trash,
@@ -172,6 +172,7 @@ const OPERATIONS: [Switch; 5] = [
     switch("Skip .git, node_modules and target in search", |s| {
         &mut s.search_skip_common
     }),
+    switch("Index folders for instant search", |s| &mut s.index_enabled),
 ];
 
 /// A card with the name of a setting and its control.
@@ -574,6 +575,36 @@ impl FileManager {
             numbers(&[1, 10, 50, 200], " MB"),
             settings.content_limit_mb,
             |s, v| s.content_limit_mb = v,
+        ));
+        for root in &settings.indexed_roots {
+            let title = root.display().to_string();
+            let path = root.clone();
+            items.push(row(
+                &title,
+                format!("indexed {title}"),
+                labelled(
+                    &title,
+                    button(context, "Remove", true, move || {
+                        Message::IndexRemove(path.clone())
+                    }),
+                ),
+            ));
+        }
+        items.push(row(
+            "Search index",
+            "search index",
+            labelled(
+                &self.index_status_text(),
+                StackPanel::new()
+                    .orientation(Orientation::Horizontal)
+                    .spacing(8.0)
+                    .children((
+                        button(context, "Index current folder", true, || {
+                            Message::IndexAddCurrent
+                        }),
+                        button(context, "Rebuild index", true, || Message::IndexRebuild),
+                    )),
+            ),
         ));
 
         groups.push(std::mem::take(&mut items));

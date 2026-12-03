@@ -125,6 +125,13 @@ pub enum Message {
     /// A change made on the settings page or by a view toggle.
     Change(Box<dyn FnOnce(&mut Settings) + Send>),
     DriveInfo(PathBuf, Option<DriveInfo>),
+    /// Adds the current folder to the indexed folders.
+    IndexAddCurrent,
+    IndexRemove(PathBuf),
+    /// Indexes every indexed folder again from scratch.
+    IndexRebuild,
+    /// Re-renders the index status while indexing runs.
+    IndexTick,
     Search,
     EndSearch,
     Found(u64, Option<(Vec<crate::search::Hit>, Batches)>),
@@ -342,6 +349,94 @@ pub struct FileManager {
     search_field: ElementRef<TextBox>,
     palette_field: ElementRef<TextBox>,
     batch_field: ElementRef<TextBox>,
+    /// The background index, when indexing is on.
+    index: Option<crate::index::service::IndexService>,
+    /// Whether an `IndexTick` is scheduled.
+    index_ticking: bool,
+}
+
+impl FileManager {
+    /// Starts, updates or stops the index to match the settings.
+    fn apply_index(&mut self, context: &ComponentContext<Self>) {
+        let settings = self.store.get();
+        if !settings.index_enabled {
+            self.index = None;
+            return;
+        }
+        let options = crate::index::Options {
+            content_bytes: settings.content_limit_mb << 20,
+            include_hidden: settings.show_hidden || settings.search_hidden,
+            include_system: settings.show_system,
+            skip_common: settings.search_skip_common,
+        };
+        let roots = settings.indexed_roots.clone();
+        match &self.index {
+            Some(index) => {
+                index.set_options(options);
+                index.set_roots(roots);
+            }
+            None => {
+                self.index = Some(crate::index::service::IndexService::start(roots, options));
+            }
+        }
+        self.tick_index(context);
+    }
+
+    /// Schedules a status refresh while any indexed folder is not ready.
+    fn tick_index(&mut self, context: &ComponentContext<Self>) {
+        let Some(index) = &self.index else { return };
+        if self.index_ticking {
+            return;
+        }
+        let status = index.status();
+        let busy = status.pending > 0
+            || status.roots.len() < self.store.get().indexed_roots.len()
+            || status.roots.iter().any(|(_, state)| {
+                !matches!(
+                    state,
+                    crate::index::RootState::Ready | crate::index::RootState::Failed(_)
+                )
+            });
+        if busy {
+            self.index_ticking = true;
+            context.spawn_background(move |_| {
+                std::thread::sleep(Duration::from_secs(1));
+                Message::IndexTick
+            });
+        }
+    }
+
+    /// One line about the index for the settings page.
+    pub(super) fn index_status_text(&self) -> String {
+        use crate::index::RootState;
+        let Some(index) = &self.index else {
+            return "Index off".into();
+        };
+        let status = index.status();
+        for (root, state) in &status.roots {
+            match state {
+                RootState::Crawling { done } => {
+                    return format!("Indexing {}… {done} items", root.display());
+                }
+                RootState::Reconciling { done } => {
+                    return format!("Updating {}… {done} items", root.display());
+                }
+                _ => {}
+            }
+        }
+        if let Some((root, RootState::Failed(error))) = status
+            .roots
+            .iter()
+            .find(|(_, state)| matches!(state, RootState::Failed(_)))
+        {
+            return format!("Indexing {} failed: {error}", root.display());
+        }
+        match status.roots.len() {
+            0 => "Index on: no folders".into(),
+            1 => "Index ready: 1 folder".into(),
+            n => format!("Index ready: {n} folders"),
+        }
+    }
 }
 
 /// Waits for the next event of the job queue off the UI thread.
@@ -499,7 +594,10 @@ impl Component for FileManager {
             search_field: ElementRef::new(),
             palette_field: ElementRef::new(),
             batch_field: ElementRef::new(),
+            index: None,
+            index_ticking: false,
         };
+        this.apply_index(context);
         this.show_tab(active_tab, context);
         this
     }
@@ -600,7 +698,7 @@ impl FileManager {
             Message::DrivesReady(drives) => {
                 self.drives = drives;
                 self.load_drive_info(context);
-                if fs::is_home_page(&self.current) {
+                if self.drives_shown() {
                     self.reload(context);
                 }
             }
@@ -957,6 +1055,7 @@ impl FileManager {
             Message::Change(change) => {
                 let watched = self.store.get().auto_refresh;
                 self.store.update(change);
+                self.apply_index(context);
                 self.apply_folder_sizes();
                 self.resort();
                 if watched != self.store.get().auto_refresh {
@@ -968,6 +1067,31 @@ impl FileManager {
                     Some(info) => self.drive_info.insert(drive, info),
                     None => self.drive_info.remove(&drive),
                 };
+            }
+            Message::IndexAddCurrent => {
+                let current = self.current.clone();
+                if !fs::is_home_page(&current) && !self.store.get().indexed_roots.contains(&current)
+                {
+                    self.store.update(|s| s.indexed_roots.push(current));
+                    self.apply_index(context);
+                }
+            }
+            Message::IndexRemove(root) => {
+                self.store
+                    .update(|s| s.indexed_roots.retain(|known| *known != root));
+                self.apply_index(context);
+            }
+            Message::IndexRebuild => {
+                if let Some(index) = &self.index {
+                    for root in self.store.get().indexed_roots.iter() {
+                        index.rebuild(root.clone());
+                    }
+                }
+                self.tick_index(context);
+            }
+            Message::IndexTick => {
+                self.index_ticking = false;
+                self.tick_index(context);
             }
             Message::Search => self.start_search(context),
             Message::EndSearch => {
@@ -1258,9 +1382,14 @@ impl FileManager {
         }
     }
 
+    /// The start page lists drives, unless it shows search results.
+    pub(super) fn drives_shown(&self) -> bool {
+        fs::is_home_page(&self.current) && self.search.is_none()
+    }
+
     /// Sorts and filters the entries according to the settings.
     fn resort(&mut self) {
-        if !fs::is_home_page(&self.current) {
+        if !self.drives_shown() {
             let settings = self.store.get();
             let options = SortOptions {
                 key: settings.sort_key,
@@ -1277,7 +1406,7 @@ impl FileManager {
     /// Recomputes the visible rows from the filter text and the hidden toggle.
     fn apply_filter(&mut self) {
         let settings = self.store.get();
-        let home = fs::is_home_page(&self.current);
+        let home = self.drives_shown();
         // Search results already match, and the walk decided about hidden items.
         let searching = self.search.is_some();
         let query = if searching {
@@ -1336,7 +1465,7 @@ impl FileManager {
 
     /// The selected paths, top to bottom.
     fn selected(&self) -> Vec<PathBuf> {
-        if fs::is_home_page(&self.current) {
+        if self.drives_shown() {
             return Vec::new();
         }
         self.visible

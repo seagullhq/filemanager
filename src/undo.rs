@@ -26,7 +26,7 @@ pub trait Trash: Send {
 
 /// Only local fixed drives are sure to have a Recycle Bin.
 #[cfg(windows)]
-fn has_recycle_bin(path: &Path) -> bool {
+pub(crate) fn has_recycle_bin(path: &Path) -> bool {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
     const DRIVE_FIXED: u32 = 3;
@@ -44,7 +44,7 @@ fn has_recycle_bin(path: &Path) -> bool {
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
-fn has_recycle_bin(_: &Path) -> bool {
+pub(crate) fn has_recycle_bin(_: &Path) -> bool {
     true
 }
 

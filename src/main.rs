@@ -10,6 +10,7 @@ mod compare;
 mod details;
 mod drag_out;
 mod fs;
+mod index;
 #[allow(dead_code)]
 mod library;
 mod ops;

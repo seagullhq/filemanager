@@ -534,7 +534,7 @@ impl FileManager {
     /// Moves by `step` rows, starting at an end if nothing is selected.
     fn move_selection(&mut self, step: isize, extend: bool, context: &ComponentContext<Self>) {
         let order = self.order();
-        if order.is_empty() || fs::is_home_page(&self.current) {
+        if order.is_empty() || self.drives_shown() {
             return;
         }
         let last = order.len() - 1;

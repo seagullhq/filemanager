@@ -28,7 +28,7 @@ use crate::fs::Entry;
 
 const BATCH: usize = 50;
 /// Folders full of generated or tool files, skipped when `Limits::skip_common` is set.
-const COMMON_FOLDERS: [&str; 5] = [
+pub(crate) const COMMON_FOLDERS: [&str; 5] = [
     ".git",
     "node_modules",
     "target",
@@ -65,6 +65,61 @@ struct ContentTerm {
     pattern: String,
     regex: Regex,
     unwanted: bool,
+    /// Lower-case text of a plain (non-regex) term.
+    literal: Option<String>,
+}
+
+/// What a query looks at besides the name and content, so items from an
+/// index can be checked without touching the disk.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Stat {
+    pub is_dir: bool,
+    pub is_link: bool,
+    pub size: u64,
+    pub modified: Option<SystemTime>,
+    pub created: Option<SystemTime>,
+    /// Windows file attributes; 0 elsewhere.
+    pub attributes: u32,
+}
+
+impl Stat {
+    pub fn from_metadata(metadata: &fs::Metadata) -> Self {
+        #[cfg(windows)]
+        let attributes = std::os::windows::fs::MetadataExt::file_attributes(metadata);
+        #[cfg(not(windows))]
+        let attributes = 0;
+        Self {
+            is_dir: metadata.is_dir(),
+            is_link: metadata.is_symlink(),
+            size: metadata.len(),
+            modified: metadata.modified().ok(),
+            created: metadata.created().ok(),
+            attributes,
+        }
+    }
+}
+
+const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+const FILE_ATTRIBUTE_SYSTEM: u32 = 0x4;
+
+/// A search result entry built from a [`Stat`].
+pub fn hit_entry(path: PathBuf, display_name: String, stat: &Stat) -> Entry {
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    Entry {
+        name: display_name,
+        is_dir: stat.is_dir,
+        is_hidden: file_name.starts_with('.') || stat.attributes & FILE_ATTRIBUTE_HIDDEN != 0,
+        is_system: stat.attributes & FILE_ATTRIBUTE_SYSTEM != 0,
+        is_link: stat.is_link,
+        is_broken: false,
+        size: stat.size,
+        modified: stat.modified,
+        created: stat.created,
+        path,
+    }
 }
 
 /// Answers whether a path carries a tag. The caller owns the tag storage.
@@ -226,15 +281,16 @@ impl Query {
                 .or_else(|| raw.strip_prefix("content:").map(|c| (false, c)))
             {
                 let content = unquote(content);
-                let pattern = match content.strip_prefix("re:") {
-                    Some(pattern) => pattern.to_string(),
-                    None => regex::escape(&content),
+                let (pattern, literal) = match content.strip_prefix("re:") {
+                    Some(pattern) => (pattern.to_string(), None),
+                    None => (regex::escape(&content), Some(content.to_lowercase())),
                 };
                 let regex = RegexBuilder::new(&pattern).case_insensitive(true).build()?;
                 query.content.push(ContentTerm {
                     pattern,
                     regex,
                     unwanted,
+                    literal,
                 });
             } else if let Some(tag) = raw.strip_prefix("tag:") {
                 let tag = unquote(tag).to_lowercase();
@@ -309,16 +365,22 @@ impl Query {
                 && self.tags.is_empty())
     }
 
-    /// `None` when the item does not match; otherwise the first matching line, if any.
-    fn matches(
-        &self,
-        path: &Path,
-        name: &str,
-        metadata: &fs::Metadata,
-        content_limit: u64,
-        tags: &dyn TagLookup,
-        cancelled: &AtomicBool,
-    ) -> Option<Option<(u64, String)>> {
+    /// True when any `content:` or `-content:` term exists.
+    pub fn wants_content(&self) -> bool {
+        !self.content.is_empty()
+    }
+
+    /// Wanted, non-regex content texts (lower case), for an index prefilter.
+    pub fn literal_terms(&self) -> Vec<String> {
+        self.content
+            .iter()
+            .filter(|t| !t.unwanted)
+            .filter_map(|t| t.literal.clone())
+            .collect()
+    }
+
+    /// Every condition except content.
+    pub fn matches_stat(&self, path: &Path, name: &str, stat: &Stat, tags: &dyn TagLookup) -> bool {
         let lower = name.to_lowercase();
         let names = self.names.iter().all(|wanted| match wanted {
             Name::Contains(part) => lower.contains(part),
@@ -330,17 +392,54 @@ impl Query {
             || self.min_size.is_some()
             || self.max_size.is_some()
             || !self.content.is_empty();
-        let described = names
-            && (!wants_file || metadata.is_file())
+        let is_file = !stat.is_dir && !stat.is_link;
+        names
+            && (!wants_file || is_file)
             && self.extension.as_ref().is_none_or(|wanted| {
                 path.extension()
                     .is_some_and(|e| e.to_string_lossy().to_lowercase() == *wanted)
             })
-            && self.min_size.is_none_or(|size| metadata.len() > size)
-            && self.max_size.is_none_or(|size| metadata.len() < size)
-            && self.date_matches(metadata)
-            && self.tags.iter().all(|tag| tags.has_tag(path, tag));
-        if !described {
+            && self.min_size.is_none_or(|size| stat.size > size)
+            && self.max_size.is_none_or(|size| stat.size < size)
+            && self.date_matches(stat.modified)
+            && self.tags.iter().all(|tag| tags.has_tag(path, tag))
+    }
+
+    /// The content terms against text in memory, with the same rules and
+    /// snippet as a file search: `None` when it does not match.
+    pub fn matches_text(&self, text: &str) -> Option<Option<(u64, String)>> {
+        let mut seen = vec![false; self.content.len()];
+        let mut first = None;
+        for (index, line) in text.lines().enumerate() {
+            for (term, seen) in self.content.iter().zip(&mut seen) {
+                if term.regex.is_match(line) {
+                    *seen = true;
+                    if !term.unwanted && first.is_none() {
+                        let snippet: String = line.trim().chars().take(SNIPPET_CHARS).collect();
+                        first = Some((index as u64 + 1, snippet));
+                    }
+                }
+            }
+        }
+        let wanted = self
+            .content
+            .iter()
+            .zip(&seen)
+            .all(|(t, s)| t.unwanted != *s);
+        wanted.then_some(first)
+    }
+
+    /// `None` when the item does not match; otherwise the first matching line, if any.
+    fn matches(
+        &self,
+        path: &Path,
+        name: &str,
+        metadata: &fs::Metadata,
+        content_limit: u64,
+        tags: &dyn TagLookup,
+        cancelled: &AtomicBool,
+    ) -> Option<Option<(u64, String)>> {
+        if !self.matches_stat(path, name, &Stat::from_metadata(metadata), tags) {
             return None;
         }
         // Last, because it reads the file.
@@ -357,11 +456,11 @@ impl Query {
         }
     }
 
-    fn date_matches(&self, metadata: &fs::Metadata) -> bool {
+    fn date_matches(&self, modified: Option<SystemTime>) -> bool {
         if self.modified_from.is_none() && self.modified_until.is_none() {
             return true;
         }
-        let Ok(modified) = metadata.modified() else {
+        let Some(modified) = modified else {
             return false;
         };
         self.modified_from.is_none_or(|from| modified >= from)
@@ -372,7 +471,7 @@ impl Query {
 /// Placeholders of cloud files (OneDrive and others): reading them would
 /// download them, so their content is never searched.
 #[cfg(windows)]
-fn is_cloud_placeholder(metadata: &fs::Metadata) -> bool {
+pub(crate) fn is_cloud_placeholder(metadata: &fs::Metadata) -> bool {
     use std::os::windows::fs::MetadataExt;
     const RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
     const RECALL_ON_OPEN: u32 = 0x0004_0000;
@@ -381,12 +480,12 @@ fn is_cloud_placeholder(metadata: &fs::Metadata) -> bool {
 }
 
 #[cfg(not(windows))]
-fn is_cloud_placeholder(_: &fs::Metadata) -> bool {
+pub(crate) fn is_cloud_placeholder(_: &fs::Metadata) -> bool {
     false
 }
 
 /// Opens for reading without locking other programs out of the file.
-fn open_shared(path: &Path) -> io::Result<fs::File> {
+pub(crate) fn open_shared(path: &Path) -> io::Result<fs::File> {
     let mut options = fs::File::options();
     options.read(true);
     #[cfg(windows)]
@@ -470,7 +569,7 @@ fn find_content(
 
 /// The text of an Office or OpenDocument file, or `None` for other files.
 /// `Some(None)` means the document could not be read.
-fn office_text(path: &Path, cancelled: &AtomicBool) -> Option<Option<String>> {
+pub(crate) fn office_text(path: &Path, cancelled: &AtomicBool) -> Option<Option<String>> {
     let extension = path.extension()?.to_string_lossy().to_lowercase();
     let parts: fn(&str) -> bool = match extension.as_str() {
         "docx" | "docm" => |name| name == "word/document.xml",
@@ -533,7 +632,7 @@ fn xml_text(xml: &str) -> String {
 
 /// Runs the rest of the calling thread's work with low CPU and I/O priority.
 #[cfg(windows)]
-fn lower_priority() {
+pub(crate) fn lower_priority() {
     use windows_sys::Win32::System::Threading::{
         GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN,
     };
@@ -544,20 +643,27 @@ fn lower_priority() {
 }
 
 #[cfg(not(windows))]
-fn lower_priority() {}
+pub(crate) fn lower_priority() {}
 
 /// Walks `root` on several threads and passes the matches to `found` in
 /// batches. Links are not followed and unreadable folders are skipped. `tags`
 /// answers the `tag:` words.
 pub fn run_with_tags(
-    root: &Path,
+    roots: &[PathBuf],
     query: &Query,
     limits: Limits,
     cancelled: &Arc<AtomicBool>,
     tags: &(dyn TagLookup + Sync),
     mut found: impl FnMut(Vec<Hit>),
 ) {
-    let walker = WalkBuilder::new(root)
+    let Some((first, others)) = roots.split_first() else {
+        return;
+    };
+    let mut walker = WalkBuilder::new(first);
+    for root in others {
+        walker.add(root);
+    }
+    let walker = walker
         .standard_filters(false)
         .follow_links(false)
         .filter_entry(move |item| {
@@ -619,7 +725,11 @@ pub fn run_with_tags(
                     let path = dunce::simplified(item.path()).to_path_buf();
                     let entry = Entry {
                         // Shows where the match is.
-                        name: relative(&path, dunce::simplified(root)),
+                        name: match roots {
+                            [root] => relative(&path, dunce::simplified(root)),
+                            // Several drives: the full path says which one.
+                            _ => path.to_string_lossy().into_owned(),
+                        },
                         is_dir: metadata.is_dir(),
                         is_hidden: crate::fs::is_hidden(&name, &metadata),
                         is_system: crate::fs::is_system(&metadata),
@@ -790,7 +900,7 @@ mod tests {
     ) -> Vec<String> {
         let mut names = Vec::new();
         run_with_tags(
-            root,
+            &[root.to_path_buf()],
             &Query::parse(text).unwrap(),
             limits(hidden),
             &Arc::default(),
@@ -851,7 +961,7 @@ mod tests {
 
         let cancelled = Arc::new(AtomicBool::new(true));
         run_with_tags(
-            &root,
+            std::slice::from_ref(&root),
             &Query::parse("r").unwrap(),
             limits(true),
             &cancelled,
@@ -1039,7 +1149,7 @@ mod tests {
         fs::write(root.join("a.txt"), "one\n  two needle  \nneedle again\n").unwrap();
         let mut hits = Vec::new();
         run_with_tags(
-            &root,
+            std::slice::from_ref(&root),
             &Query::parse("content:needle").unwrap(),
             limits(false),
             &Arc::default(),
@@ -1064,7 +1174,7 @@ mod tests {
         few.results = 3;
         let mut count = 0;
         run_with_tags(
-            &root,
+            std::slice::from_ref(&root),
             &Query::parse("*.js").unwrap(),
             few,
             &Arc::default(),
@@ -1094,6 +1204,33 @@ mod tests {
             ["letter.docx"]
         );
         fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn matches_text_follows_file_rules() {
+        let query = Query::parse("content:needle -content:skip").unwrap();
+        assert_eq!(
+            query.matches_text("one\n   a Needle here  \nthree"),
+            Some(Some((2, "a Needle here".to_string())))
+        );
+        assert_eq!(query.matches_text("needle\nskip"), None);
+        assert_eq!(query.matches_text("nothing"), None);
+        let query = Query::parse("-content:skip").unwrap();
+        assert_eq!(query.matches_text("fine"), Some(None));
+        let long = "x".repeat(SNIPPET_CHARS + 50);
+        let query = Query::parse("content:x").unwrap();
+        let (_, snippet) = query.matches_text(&long).unwrap().unwrap();
+        assert_eq!(snippet.chars().count(), SNIPPET_CHARS);
+    }
+
+    #[test]
+    fn literal_terms_skip_regex_and_unwanted() {
+        let query =
+            Query::parse("content:Hello content:re:wor.d -content:Bad content:\"Two Words\"")
+                .unwrap();
+        assert!(query.wants_content());
+        assert_eq!(query.literal_terms(), vec!["hello", "two words"]);
+        assert!(!Query::parse("name").unwrap().wants_content());
     }
 
     #[test]
