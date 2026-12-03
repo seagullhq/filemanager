@@ -10,8 +10,9 @@ use super::store::Store;
 use super::{FileRecord, Options, extract};
 use crate::search::{COMMON_FOLDERS, lower_priority};
 
-/// Items written per transaction.
-const BATCH: usize = 500;
+/// Items written per transaction, unless their text reaches `BATCH_BYTES` first.
+const BATCH: usize = 2000;
+const BATCH_BYTES: usize = 16 << 20;
 
 /// Walks `root` into `store` with the same filters as live search, then marks
 /// it complete. Workers extract text; this thread owns the store and writes.
@@ -25,6 +26,7 @@ pub fn crawl(
     let walker = WalkBuilder::new(root)
         .standard_filters(false)
         .follow_links(false)
+        .threads(super::WORKERS)
         .filter_entry(move |item| {
             // The root itself is always walked.
             item.depth() == 0
@@ -33,7 +35,8 @@ pub fn crawl(
                 })
         })
         .build_parallel();
-    let (sender, records) = sync_channel::<(FileRecord, Option<String>)>(BATCH * 2);
+    let (sender, records) = sync_channel::<(FileRecord, Option<String>)>(64);
+    store.set_bulk(true)?;
     let mut done = 0u64;
     let result = std::thread::scope(|scope| {
         scope.spawn(move || {
@@ -76,9 +79,12 @@ pub fn crawl(
         // `records` is moved in so it drops on error, which stops the walkers.
         let records = records;
         let mut batch = Vec::with_capacity(BATCH);
+        let mut bytes = 0;
         for record in records.iter() {
+            bytes += record.1.as_ref().map_or(0, String::len);
             batch.push(record);
-            if batch.len() >= BATCH {
+            if batch.len() >= BATCH || bytes >= BATCH_BYTES {
+                bytes = 0;
                 store.write_batch(&batch, &[])?;
                 done += batch.len() as u64;
                 batch.clear();
@@ -92,6 +98,8 @@ pub fn crawl(
         }
         anyhow::Ok(())
     });
+    // Merging stays off only for the walk; `optimize` follows when it ends.
+    store.set_bulk(false)?;
     result?;
     if cancelled.load(Ordering::Relaxed) {
         return Ok(());
@@ -155,7 +163,7 @@ mod tests {
         assert_eq!(paths.len(), 4, "{paths:?}");
         assert_eq!(last, 4);
         let mut names = Vec::new();
-        store.candidates(&root, Some(&fts_literal("hello")), &mut |record| {
+        store.candidates(&root, Some(&fts_literal("hello")), None, &mut |record| {
             names.push(record.name);
             true
         })?;

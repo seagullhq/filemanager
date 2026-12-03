@@ -379,6 +379,19 @@ impl Query {
             .collect()
     }
 
+    /// Lower-case texts every matching name contains, for an index prefilter:
+    /// plain name words and `.ext` of `ext:`.
+    pub fn name_terms(&self) -> Vec<String> {
+        self.names
+            .iter()
+            .filter_map(|name| match name {
+                Name::Contains(part) => Some(part.clone()),
+                _ => None,
+            })
+            .chain(self.extension.as_ref().map(|e| format!(".{e}")))
+            .collect()
+    }
+
     /// Every condition except content.
     pub fn matches_stat(&self, path: &Path, name: &str, stat: &Stat, tags: &dyn TagLookup) -> bool {
         let lower = name.to_lowercase();
@@ -666,6 +679,8 @@ pub fn run_with_tags(
     let walker = walker
         .standard_filters(false)
         .follow_links(false)
+        // Few readers: the disk is the limit, and each holds a buffer.
+        .threads(crate::index::WORKERS)
         .filter_entry(move |item| {
             let name = item.file_name().to_string_lossy();
             if limits.skip_common
@@ -680,7 +695,7 @@ pub fn run_with_tags(
             })
         })
         .build_parallel();
-    let (sender, hits) = sync_channel::<Hit>(1024);
+    let (sender, hits) = sync_channel::<Hit>(256);
     let count = AtomicUsize::new(0);
     let (cancelled, count) = (&**cancelled, &count);
     // `move`, so the receiver is dropped (and blocked walkers stop) before the join.
@@ -725,11 +740,8 @@ pub fn run_with_tags(
                     let path = dunce::simplified(item.path()).to_path_buf();
                     let entry = Entry {
                         // Shows where the match is.
-                        name: match roots {
-                            [root] => relative(&path, dunce::simplified(root)),
-                            // Several drives: the full path says which one.
-                            _ => path.to_string_lossy().into_owned(),
-                        },
+                        // Only the name; the path is in `path`.
+                        name: name.to_string(),
                         is_dir: metadata.is_dir(),
                         is_hidden: crate::fs::is_hidden(&name, &metadata),
                         is_system: crate::fs::is_system(&metadata),
@@ -775,6 +787,7 @@ pub fn run_with_tags(
     });
 }
 
+#[cfg(test)]
 fn relative(path: &Path, root: &Path) -> String {
     let relative: PathBuf = path.strip_prefix(root).unwrap_or(path).into();
     relative.to_string_lossy().into_owned()
@@ -909,7 +922,7 @@ mod tests {
                 names.extend(
                     batch
                         .into_iter()
-                        .map(|hit| hit.entry.name.replace('\\', "/")),
+                        .map(|hit| relative(&hit.entry.path, root).replace('\\', "/")),
                 )
             },
         );

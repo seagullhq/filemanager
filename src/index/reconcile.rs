@@ -1,21 +1,74 @@
 //! Catches the index up with the disk: after a restart (`reconcile`) and for
 //! paths reported by the watcher (`refresh_paths`).
 
-use std::collections::HashSet;
+use std::collections::HashMap;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{SyncSender, sync_channel};
+use std::sync::{Condvar, Mutex};
+use std::time::Duration;
 
 use anyhow::Result;
-use ignore::WalkBuilder;
 
 use super::store::Store;
 use super::{FileRecord, Options, crawl, extract, to_nanos};
 
 /// Records written per transaction.
-const BATCH: usize = 500;
+const BATCH: usize = 1000;
+/// Text held before a write, so a run of large files does not pile up.
+const BATCH_BYTES: usize = 16 << 20;
 
-/// Brings a complete root up to date after the app was closed: walks the
-/// disk, re-extracts new or changed items and removes the vanished ones.
+/// Folders waiting to be compared, shared by the workers. Holds paths only.
+struct Folders {
+    /// Waiting folders, and how many are being worked on.
+    state: Mutex<(Vec<PathBuf>, usize)>,
+    changed: Condvar,
+}
+
+impl Folders {
+    /// The next folder, or `None` when all are done or the run is cancelled.
+    fn next(&self, cancelled: &AtomicBool, stopped: &AtomicBool) -> Option<PathBuf> {
+        let mut state = self.state.lock().ok()?;
+        loop {
+            if cancelled.load(Ordering::Relaxed) || stopped.load(Ordering::Relaxed) {
+                return None;
+            }
+            if let Some(folder) = state.0.pop() {
+                state.1 += 1;
+                return Some(folder);
+            }
+            if state.1 == 0 {
+                return None;
+            }
+            // A timeout, so a cancel is noticed even if nobody notifies.
+            state = self
+                .changed
+                .wait_timeout(state, Duration::from_millis(100))
+                .ok()?
+                .0;
+        }
+    }
+
+    /// Ends work on one folder and queues its subfolders.
+    fn finish(&self, subfolders: Vec<PathBuf>) {
+        if let Ok(mut state) = self.state.lock() {
+            state.0.extend(subfolders);
+            state.1 -= 1;
+        }
+        self.changed.notify_all();
+    }
+}
+
+/// What a worker found in part of one folder: new or changed items, vanished
+/// paths, and how many items it looked at.
+type Found = Result<(Vec<(FileRecord, Option<String>)>, Vec<PathBuf>, u64)>;
+
+/// Brings a complete root up to date after the app was closed. Workers each
+/// take one folder at a time, compare its listing with the stored children
+/// (through their own read-only connection) and extract text only for new or
+/// changed files; this thread writes. Memory stays at a few folders' worth of
+/// entries whatever the size of the root.
 pub fn reconcile(
     store: &mut Store,
     root: &Path,
@@ -25,63 +78,137 @@ pub fn reconcile(
 ) -> Result<()> {
     crate::search::lower_priority();
     let root = dunce::simplified(root).to_path_buf();
-    let mut seen: HashSet<PathBuf> = HashSet::new();
-    seen.insert(root.clone());
-    let mut upserts = Vec::new();
-    let mut done = 0u64;
+    let folders = Folders {
+        state: Mutex::new((vec![root], 0)),
+        changed: Condvar::new(),
+    };
+    let (sender, found) = sync_channel::<Found>(super::WORKERS * 2);
+    let readers = (0..super::WORKERS)
+        .map(|_| store.reader())
+        .collect::<Result<Vec<_>>>()?;
+    // Set when the writer is gone (it failed), so the workers stop too.
+    let stopped = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        for reader in readers {
+            let (sender, folders) = (sender.clone(), &folders);
+            let stopped = &stopped;
+            scope.spawn(move || {
+                crate::search::lower_priority();
+                while let Some(folder) = folders.next(cancelled, stopped) {
+                    let (subfolders, sent) = compare(&reader, &folder, options, cancelled, &sender);
+                    folders.finish(subfolders);
+                    if !sent {
+                        stopped.store(true, Ordering::Relaxed);
+                    }
+                }
+            });
+        }
+        drop(sender);
+        // Moved in, so it drops on error and the workers stop sending.
+        let found = found;
+        let mut upserts = Vec::new();
+        let mut removals = Vec::new();
+        let (mut bytes, mut done) = (0, 0u64);
+        for part in found.iter() {
+            let (changed, vanished, seen) = part?;
+            done += seen;
+            bytes += changed
+                .iter()
+                .map(|(_, text)| text.as_ref().map_or(0, String::len))
+                .sum::<usize>();
+            upserts.extend(changed);
+            removals.extend(vanished);
+            if upserts.len() + removals.len() >= BATCH || bytes >= BATCH_BYTES {
+                store.write_batch(&upserts, &removals)?;
+                upserts.clear();
+                removals.clear();
+                bytes = 0;
+                progress(done);
+            }
+        }
+        store.write_batch(&upserts, &removals)?;
+        progress(done);
+        Ok(())
+    })
+}
 
-    let walker = WalkBuilder::new(&root)
-        .standard_filters(false)
-        .follow_links(false)
-        .filter_entry(move |entry| {
-            entry.depth() == 0
-                || entry.metadata().is_ok_and(|metadata| {
-                    crawl::wanted(&entry.file_name().to_string_lossy(), &metadata, options)
-                })
+/// Compares one folder with its stored children and sends the differences,
+/// in parts when much text piles up. Returns the subfolders to compare next,
+/// and false when the writer no longer listens.
+/// An unreadable folder keeps what the index knew about it.
+fn compare(
+    reader: &Store,
+    folder: &Path,
+    options: Options,
+    cancelled: &AtomicBool,
+    sender: &SyncSender<Found>,
+) -> (Vec<PathBuf>, bool) {
+    let mut subfolders = Vec::new();
+    let Ok(listing) = fs::read_dir(folder) else {
+        return (subfolders, true);
+    };
+    let stored = match reader.children(folder) {
+        Ok(stored) => stored,
+        Err(error) => {
+            sender.send(Err(error)).ok();
+            return (subfolders, false);
+        }
+    };
+    let mut stored: HashMap<String, (PathBuf, u64, Option<i64>)> = stored
+        .into_iter()
+        .map(|(path, size, modified)| {
+            (
+                path.to_string_lossy().to_lowercase(),
+                (path, size, modified),
+            )
         })
-        .build();
-    for entry in walker {
+        .collect();
+    let mut changed = Vec::new();
+    let (mut bytes, mut seen) = (0, 0u64);
+    for entry in listing.flatten() {
         if cancelled.load(Ordering::Relaxed) {
-            return Ok(());
+            // A partial listing cannot tell what vanished.
+            return (subfolders, true);
         }
-        let Ok(entry) = entry else { continue };
-        if entry.depth() == 0 {
-            continue;
-        }
-        let path = dunce::simplified(entry.path()).to_path_buf();
+        // Does not follow links, like the walks.
         let Ok(metadata) = entry.metadata() else {
             continue;
         };
-        let record = FileRecord::from_metadata(&path, &metadata);
-        seen.insert(record.path.clone());
-        done += 1;
-        if store.stamp(&record.path)? == Some((record.size, to_nanos(record.modified))) {
+        if !crawl::wanted(&entry.file_name().to_string_lossy(), &metadata, options) {
+            // Left in `stored`, so it is removed if it was indexed before.
+            continue;
+        }
+        let record = FileRecord::from_metadata(&entry.path(), &metadata);
+        seen += 1;
+        if record.is_dir {
+            subfolders.push(record.path.clone());
+        }
+        let old = stored.remove(&record.path.to_string_lossy().to_lowercase());
+        if old.is_some_and(|(_, size, modified)| {
+            (size, modified) == (record.size, to_nanos(record.modified))
+        }) {
             continue;
         }
         let text = if record.is_dir {
             None
         } else {
-            extract::document_text(&path, &metadata, options.content_bytes, cancelled)
+            extract::document_text(&record.path, &metadata, options.content_bytes, cancelled)
         };
-        upserts.push((record, text));
-        if upserts.len() >= BATCH {
-            store.write_batch(&upserts, &[])?;
-            upserts.clear();
-            progress(done);
+        bytes += text.as_ref().map_or(0, String::len);
+        changed.push((record, text));
+        if bytes >= BATCH_BYTES / super::WORKERS {
+            if sender
+                .send(Ok((std::mem::take(&mut changed), Vec::new(), seen)))
+                .is_err()
+            {
+                return (subfolders, false);
+            }
+            (bytes, seen) = (0, 0);
         }
     }
-    if cancelled.load(Ordering::Relaxed) {
-        return Ok(());
-    }
-
-    let removals: Vec<PathBuf> = store
-        .paths_under(&root)?
-        .into_iter()
-        .filter(|path| !seen.contains(path))
-        .collect();
-    store.write_batch(&upserts, &removals)?;
-    progress(done);
-    Ok(())
+    let vanished = stored.into_values().map(|(path, ..)| path).collect();
+    let sent = sender.send(Ok((changed, vanished, seen))).is_ok();
+    (subfolders, sent)
 }
 
 /// Re-checks paths reported by the watcher: existing and wanted ones are
@@ -173,6 +300,7 @@ mod tests {
         store.candidates(
             &root,
             Some(&super::super::store::fts_literal("changed")),
+            None,
             &mut |record| {
                 texts.push(record.name);
                 true

@@ -1,7 +1,9 @@
 //! Answers a `search::Query` from the index. See `super` for the contract.
 
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, sync_channel};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
@@ -21,7 +23,7 @@ pub fn search(
     query: &Query,
     limits: Limits,
     cancelled: &AtomicBool,
-    tags: &dyn TagLookup,
+    tags: &(dyn TagLookup + Sync),
     found: &mut dyn FnMut(Vec<Hit>),
 ) -> Result<()> {
     let store = Store::open_read_only(&super::index_path())?;
@@ -67,15 +69,25 @@ fn fts_expression(query: &Query) -> Result<Option<String>> {
     Ok(Some(terms.join(" AND ")))
 }
 
-/// Whether one stored record answers the query, and with which snippet.
-fn record_hit(
+/// FTS5 expression for the texts every matching name contains, if any is long
+/// enough for the trigram index.
+fn names_expression(query: &Query) -> Option<String> {
+    let terms: Vec<String> = query
+        .name_terms()
+        .iter()
+        .filter(|t| t.chars().count() >= 3)
+        .map(|t| fts_literal(t))
+        .collect();
+    (!terms.is_empty()).then(|| terms.join(" AND "))
+}
+
+/// The checks that need no file: hidden, system, names, sizes, dates, tags.
+fn prefilter(
     record: &FileRecord,
-    roots: &[PathBuf],
     query: &Query,
     limits: Limits,
     tags: &dyn TagLookup,
-    cancelled: &AtomicBool,
-) -> Option<Hit> {
+) -> Option<Stat> {
     let hidden = record.name.starts_with('.') || record.attributes & HIDDEN != 0;
     if (!limits.include_hidden && hidden)
         || (!limits.include_system && record.attributes & SYSTEM != 0)
@@ -90,85 +102,155 @@ fn record_hit(
         created: record.created,
         attributes: record.attributes,
     };
-    if !query.matches_stat(&record.path, &record.name, &stat, tags) {
-        return None;
-    }
-    let snippet = if query.wants_content() {
-        // The index only narrows the candidates; the file itself decides.
-        let metadata = std::fs::metadata(&record.path).ok()?;
-        let text = super::extract::document_text(
-            &record.path,
-            &metadata,
-            limits.content_bytes,
-            cancelled,
-        )?;
-        query.matches_text(&text)?
-    } else {
-        None
-    };
-    let name = match roots {
-        [root] => {
-            let root = dunce::simplified(root);
-            let rel: PathBuf = record
-                .path
-                .strip_prefix(root)
-                .unwrap_or(&record.path)
-                .into();
-            rel.to_string_lossy().into_owned()
-        }
-        _ => record.path.to_string_lossy().into_owned(),
-    };
-    Some(Hit {
-        entry: search::hit_entry(record.path.clone(), name, &stat),
-        snippet,
-    })
+    query
+        .matches_stat(&record.path, &record.name, &stat, tags)
+        .then_some(stat)
 }
 
-/// `search` against an open store.
+/// Reads a candidate: the index only narrows them, the file itself decides.
+fn confirm(
+    record: &FileRecord,
+    query: &Query,
+    limits: Limits,
+    cancelled: &AtomicBool,
+) -> Option<Option<(u64, String)>> {
+    let metadata = std::fs::metadata(&record.path).ok()?;
+    let text =
+        super::extract::document_text(&record.path, &metadata, limits.content_bytes, cancelled)?;
+    query.matches_text(&text)
+}
+
+fn make_hit(record: FileRecord, stat: &Stat, snippet: Option<(u64, String)>) -> Hit {
+    // Only the name; the path is in the entry.
+    let name = record.name.clone();
+    Hit {
+        entry: search::hit_entry(record.path, name, stat),
+        snippet,
+    }
+}
+
+/// Collects hits into batches for `found`, up to the result limit.
+struct Output<'a> {
+    found: &'a mut dyn FnMut(Vec<Hit>),
+    batch: Vec<Hit>,
+    count: usize,
+    last_sent: Instant,
+    limits: Limits,
+    cancelled: &'a AtomicBool,
+}
+
+impl Output<'_> {
+    fn done(&self) -> bool {
+        self.cancelled.load(Ordering::Relaxed) || self.count >= self.limits.results
+    }
+
+    fn push(&mut self, hit: Hit) {
+        if self.done() {
+            return;
+        }
+        self.batch.push(hit);
+        self.count += 1;
+        if self.batch.len() >= BATCH || self.last_sent.elapsed() > Duration::from_millis(200) {
+            (self.found)(std::mem::take(&mut self.batch));
+            self.last_sent = Instant::now();
+        }
+    }
+
+    fn finish(mut self) {
+        if !self.batch.is_empty() && !self.cancelled.load(Ordering::Relaxed) {
+            (self.found)(std::mem::take(&mut self.batch));
+        }
+    }
+}
+
+/// `search` against an open store. Candidates whose content has to be read
+/// are confirmed on several threads: reading files is the slow part.
 fn search_in(
     store: &Store,
     roots: &[PathBuf],
     query: &Query,
     limits: Limits,
     cancelled: &AtomicBool,
-    tags: &dyn TagLookup,
+    tags: &(dyn TagLookup + Sync),
     found: &mut dyn FnMut(Vec<Hit>),
 ) -> Result<()> {
     let fts = fts_expression(query)?;
-    let mut batch = Vec::new();
-    let mut count = 0;
-    let mut last_sent = Instant::now();
-    for root in roots {
-        let root_key = dunce::simplified(root);
-        store.candidates(root_key, fts.as_deref(), &mut |record| {
-            if cancelled.load(Ordering::Relaxed) || count >= limits.results {
+    let names = names_expression(query);
+    let mut out = Output {
+        found,
+        batch: Vec::new(),
+        count: 0,
+        last_sent: Instant::now(),
+        limits,
+        cancelled,
+    };
+    let each_root = |each: &mut dyn FnMut(FileRecord) -> bool| -> Result<()> {
+        for root in roots {
+            let root_key = dunce::simplified(root);
+            store.candidates(root_key, fts.as_deref(), names.as_deref(), &mut |record| {
+                // The root itself is not a result.
+                inside(root_key, &record.path) || each(record)
+            })?;
+        }
+        Ok(())
+    };
+    if !query.wants_content() {
+        each_root(&mut |record| {
+            if let Some(stat) = prefilter(&record, query, limits, tags) {
+                out.push(make_hit(record, &stat, None));
+            }
+            !out.done()
+        })?;
+        out.finish();
+        return Ok(());
+    }
+    let workers = super::WORKERS;
+    let (jobs, queue) = sync_channel::<(FileRecord, Stat)>(workers * 4);
+    let queue = Mutex::new(queue);
+    let (hits, results) = channel::<Hit>();
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let (hits, queue) = (hits.clone(), &queue);
+            scope.spawn(move || {
+                loop {
+                    let job = queue
+                        .lock()
+                        .map_err(|_| ())
+                        .and_then(|q| q.recv().map_err(|_| ()));
+                    let Ok((record, stat)) = job else { break };
+                    if cancelled.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if let Some(snippet) = confirm(&record, query, limits, cancelled)
+                        && hits.send(make_hit(record, &stat, snippet)).is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+        }
+        drop(hits);
+        let result = each_root(&mut |record| {
+            while let Ok(hit) = results.try_recv() {
+                out.push(hit);
+            }
+            if out.done() {
                 return false;
             }
-            if inside(root_key, &record.path) {
-                return true;
+            match prefilter(&record, query, limits, tags) {
+                Some(stat) => jobs.send((record, stat)).is_ok(),
+                None => true,
             }
-            if let Some(hit) = record_hit(&record, roots, query, limits, tags, cancelled) {
-                batch.push(hit);
-                count += 1;
-            }
-            if batch.len() >= BATCH || last_sent.elapsed() > Duration::from_millis(200) {
-                if !batch.is_empty() {
-                    found(std::mem::take(&mut batch));
-                }
-                last_sent = Instant::now();
-            }
-            true
-        })?;
-        if cancelled.load(Ordering::Relaxed) || count >= limits.results {
-            break;
+        });
+        // Workers finish the queued candidates, then stop.
+        drop(jobs);
+        for hit in results.iter() {
+            out.push(hit);
         }
-    }
-    if !batch.is_empty() && !cancelled.load(Ordering::Relaxed) {
-        found(batch);
-    }
-    Ok(())
+        out.finish();
+        result
+    })
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -97,6 +97,11 @@ pub struct Options {
     pub skip_common: bool,
 }
 
+/// Threads for walking, extracting and confirming. Each may hold one file's
+/// text (up to the content limit), so this bounds memory more than speed:
+/// the disk is the limit past a few readers.
+pub const WORKERS: usize = 4;
+
 /// `%LOCALAPPDATA%\filemanager\index.db`.
 pub fn index_path() -> PathBuf {
     dirs::data_local_dir()

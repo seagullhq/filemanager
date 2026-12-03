@@ -21,6 +21,7 @@ CREATE TABLE IF NOT EXISTS files(
     created INT,
     attributes INT
 );
+CREATE INDEX IF NOT EXISTS files_parent ON files(parent_key);
 CREATE TABLE IF NOT EXISTS roots(path TEXT PRIMARY KEY COLLATE NOCASE, complete INT);
 -- Only narrows the candidates: no positions, no copy of the text. Matches are
 -- confirmed by reading the files, so the index stays near 0.2x the text.
@@ -31,11 +32,19 @@ CREATE VIRTUAL TABLE IF NOT EXISTS texts USING fts5(
     contentless_delete=1,
     detail=none
 );
+-- Names, so name searches skip most rows instead of reading them all.
+CREATE VIRTUAL TABLE IF NOT EXISTS names USING fts5(
+    name,
+    tokenize='trigram remove_diacritics 1',
+    content='',
+    contentless_delete=1,
+    detail=none
+);
 ";
 
 /// Matches `path` equal to ?1 or starting with ?2 (a LIKE pattern escaped with '^').
 /// Bumped when the schema changes; an older index is dropped and built again.
-const VERSION: i64 = 2;
+const VERSION: i64 = 3;
 
 const UNDER: &str = "(path = ?1 OR path LIKE ?2 ESCAPE '^')";
 
@@ -44,6 +53,8 @@ const COLUMNS: &str = "path, name, is_dir, is_link, size, modified, created, att
 /// One connection to the index database.
 pub struct Store {
     conn: Connection,
+    /// The database file, so other threads can open readers on it.
+    path: PathBuf,
 }
 
 impl Store {
@@ -59,17 +70,20 @@ impl Store {
         if version != VERSION {
             // auto_vacuum only changes on an empty database followed by VACUUM.
             conn.execute_batch(
-                "DROP TABLE IF EXISTS texts; DROP TABLE IF EXISTS files; DROP TABLE IF EXISTS roots;
+                "DROP TABLE IF EXISTS texts; DROP TABLE IF EXISTS names; DROP TABLE IF EXISTS files; DROP TABLE IF EXISTS roots;
                  PRAGMA auto_vacuum=INCREMENTAL; VACUUM;",
             )?;
         }
         conn.execute_batch(
             "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;
-             PRAGMA cache_size=-65536; PRAGMA temp_store=MEMORY;",
+             PRAGMA cache_size=-8192;",
         )?;
         conn.execute_batch(SCHEMA)?;
         conn.execute_batch(&format!("PRAGMA user_version={VERSION}"))?;
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            path: path.to_path_buf(),
+        })
     }
 
     /// Read-only connection for searches.
@@ -80,7 +94,10 @@ impl Store {
         )
         .with_context(|| format!("opening {}", path.display()))?;
         conn.busy_timeout(Duration::from_secs(5))?;
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            path: path.to_path_buf(),
+        })
     }
 
     /// Upserts records with their text and removes paths with everything under them, in one transaction.
@@ -103,6 +120,9 @@ impl Store {
             let mut drop_text = tx.prepare_cached("DELETE FROM texts WHERE rowid = ?1")?;
             let mut add_text =
                 tx.prepare_cached("INSERT INTO texts(rowid, body) VALUES (?1, ?2)")?;
+            let mut drop_name = tx.prepare_cached("DELETE FROM names WHERE rowid = ?1")?;
+            let mut add_name =
+                tx.prepare_cached("INSERT INTO names(rowid, name) VALUES (?1, ?2)")?;
             for (record, text) in upserts {
                 let parent_key = record
                     .path
@@ -123,6 +143,8 @@ impl Store {
                     |row| row.get(0),
                 )?;
                 drop_text.execute([id])?;
+                drop_name.execute([id])?;
+                add_name.execute(params![id, record.name])?;
                 if let Some(text) = text {
                     add_text.execute(params![id, text])?;
                 }
@@ -130,17 +152,22 @@ impl Store {
             let mut texts = tx.prepare_cached(&format!(
                 "DELETE FROM texts WHERE rowid IN (SELECT id FROM files WHERE {UNDER})"
             ))?;
+            let mut names = tx.prepare_cached(&format!(
+                "DELETE FROM names WHERE rowid IN (SELECT id FROM files WHERE {UNDER})"
+            ))?;
             let mut files = tx.prepare_cached(&format!("DELETE FROM files WHERE {UNDER}"))?;
             for path in removals {
-                let (exact, pattern) = under(path);
-                texts.execute(params![exact, pattern])?;
-                files.execute(params![exact, pattern])?;
+                let range = under(path);
+                texts.execute(params![range.0, range.1, range.2])?;
+                names.execute(params![range.0, range.1, range.2])?;
+                files.execute(params![range.0, range.1, range.2])?;
             }
         }
         tx.commit()?;
         Ok(())
     }
 
+    #[cfg(test)]
     /// (size, modified nanos) of a stored path.
     pub fn stamp(&self, path: &Path) -> anyhow::Result<Option<(u64, Option<i64>)>> {
         let mut statement = self
@@ -153,52 +180,87 @@ impl Store {
         })
     }
 
+    #[cfg(test)]
     /// All stored paths under root, root included.
     pub fn paths_under(&self, root: &Path) -> anyhow::Result<Vec<PathBuf>> {
         let mut statement = self
             .conn
             .prepare_cached(&format!("SELECT path FROM files WHERE {UNDER}"))?;
-        let (exact, pattern) = under(root);
+        let range = under(root);
         let paths = statement
-            .query_map(params![exact, pattern], |row| row.get::<_, String>(0))?
+            .query_map(params![range.0, range.1, range.2], |row| {
+                row.get::<_, String>(0)
+            })?
             .map(|path| path.map(PathBuf::from))
             .collect::<Result<_, _>>()?;
         Ok(paths)
     }
 
-    /// Records under root, narrowed by an FTS5 expression when given. A match
-    /// only means the file may contain the text: callers confirm it on disk.
+    /// Another, read-only connection to the same database, for a worker thread.
+    pub fn reader(&self) -> anyhow::Result<Self> {
+        Self::open_read_only(&self.path)
+    }
+
+    /// Path, size and modified nanos of the stored items directly inside `folder`.
+    pub fn children(&self, folder: &Path) -> anyhow::Result<Vec<(PathBuf, u64, Option<i64>)>> {
+        let mut statement = self
+            .conn
+            .prepare_cached("SELECT path, size, modified FROM files WHERE parent_key = ?1")?;
+        let rows = statement.query_map([folder.to_string_lossy().to_lowercase()], |row| {
+            Ok((
+                PathBuf::from(row.get::<_, String>(0)?),
+                row.get::<_, i64>(1)?.max(0) as u64,
+                row.get(2)?,
+            ))
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Records under root, narrowed by FTS5 expressions on the text and on the
+    /// name when given. A match only means the file may contain the text:
+    /// callers confirm it.
     pub fn candidates(
         &self,
         root: &Path,
         fts: Option<&str>,
+        names: Option<&str>,
         each: &mut dyn FnMut(FileRecord) -> bool,
     ) -> anyhow::Result<()> {
-        let (exact, pattern) = under(root);
-        match fts {
-            Some(fts) => {
-                let mut statement = self.conn.prepare_cached(&format!(
-                    "SELECT {COLUMNS} FROM texts JOIN files ON files.id = texts.rowid
-                     WHERE texts MATCH ?3 AND {UNDER}"
-                ))?;
-                let mut rows = statement.query(params![exact, pattern, fts])?;
-                while let Some(row) = rows.next()? {
-                    if !each(record(row)?) {
-                        break;
-                    }
-                }
+        let mut sql = format!("SELECT {COLUMNS} FROM files WHERE {UNDER}");
+        if fts.is_some() {
+            sql.push_str(" AND id IN (SELECT rowid FROM texts WHERE texts MATCH :texts)");
+        }
+        if names.is_some() {
+            sql.push_str(" AND id IN (SELECT rowid FROM names WHERE names MATCH :names)");
+        }
+        let mut statement = self.conn.prepare_cached(&sql)?;
+        let range = under(root);
+        let mut values: Vec<(&str, &dyn rusqlite::ToSql)> =
+            vec![("?1", &range.0), ("?2", &range.1), ("?3", &range.2)];
+        if let Some(fts) = &fts {
+            values.push((":texts", fts));
+        }
+        if let Some(names) = &names {
+            values.push((":names", names));
+        }
+        let mut rows = statement.query(values.as_slice())?;
+        while let Some(row) = rows.next()? {
+            if !each(record(row)?) {
+                break;
             }
-            None => {
-                let mut statement = self
-                    .conn
-                    .prepare_cached(&format!("SELECT {COLUMNS} FROM files WHERE {UNDER}"))?;
-                let mut rows = statement.query(params![exact, pattern])?;
-                while let Some(row) = rows.next()? {
-                    if !each(record(row)?) {
-                        break;
-                    }
-                }
-            }
+        }
+        Ok(())
+    }
+
+    /// While on, segments are not merged after each write, which makes a first
+    /// walk much faster. Turn off (and `optimize`) when done.
+    pub fn set_bulk(&mut self, on: bool) -> anyhow::Result<()> {
+        let automerge = if on { 0 } else { 4 };
+        for table in ["texts", "names"] {
+            self.conn.execute(
+                &format!("INSERT INTO {table}({table}, rank) VALUES('automerge', ?1)"),
+                [automerge],
+            )?;
         }
         Ok(())
     }
@@ -206,7 +268,8 @@ impl Store {
     /// Merges the index into its smallest form and gives freed pages back. For idle time.
     pub fn optimize(&mut self) -> anyhow::Result<()> {
         self.conn.execute_batch(
-            "INSERT INTO texts(texts) VALUES('optimize'); PRAGMA incremental_vacuum;
+            "INSERT INTO texts(texts) VALUES('optimize');
+             INSERT INTO names(names) VALUES('optimize'); PRAGMA incremental_vacuum;
              PRAGMA wal_checkpoint(TRUNCATE);",
         )?;
         Ok(())
@@ -263,22 +326,19 @@ pub fn fts_literal(text: &str) -> String {
         .join(" AND ")
 }
 
-/// Parameters for `UNDER`: the path itself and a LIKE pattern for its descendants.
-fn under(path: &Path) -> (String, String) {
+/// Parameters for `UNDER`: the path itself, then the bounds of its
+/// descendants. With a separator at the end, everything inside sorts between
+/// `path\` and `path]` (the character after `\`), also with NOCASE.
+fn under(path: &Path) -> (String, String, String) {
     let exact = path.to_string_lossy().into_owned();
-    let mut prefix = exact.clone();
-    if !prefix.ends_with(MAIN_SEPARATOR) {
-        prefix.push(MAIN_SEPARATOR);
+    let mut low = exact.clone();
+    if !low.ends_with(MAIN_SEPARATOR) {
+        low.push(MAIN_SEPARATOR);
     }
-    let mut pattern = String::with_capacity(prefix.len() + 1);
-    for c in prefix.chars() {
-        if matches!(c, '%' | '_' | '^') {
-            pattern.push('^');
-        }
-        pattern.push(c);
-    }
-    pattern.push('%');
-    (exact, pattern)
+    let mut high = low.clone();
+    high.pop();
+    high.push(char::from_u32(MAIN_SEPARATOR as u32 + 1).unwrap_or(MAIN_SEPARATOR));
+    (exact, low, high)
 }
 
 fn record(row: &Row) -> rusqlite::Result<FileRecord> {
@@ -349,7 +409,7 @@ mod tests {
     fn collect(store: &Store, root: &Path, fts: Option<&str>) -> Vec<PathBuf> {
         let mut out = Vec::new();
         store
-            .candidates(root, fts, &mut |r| {
+            .candidates(root, fts, None, &mut |r| {
                 out.push(r.path);
                 true
             })
