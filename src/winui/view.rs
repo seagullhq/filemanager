@@ -973,11 +973,19 @@ impl FileManager {
             Some(entry) if self.selection.len() == 1 && entry.is_dir => {
                 format!("    {}", entry.name)
             }
-            Some(entry) if self.selection.len() == 1 => format!(
-                "    {} ({})",
-                entry.name,
-                fs::format_size(entry.size, units)
-            ),
+            Some(entry) if self.selection.len() == 1 => {
+                let snippet = self
+                    .search
+                    .as_ref()
+                    .and_then(|search| search.snippets.get(&entry.path))
+                    .map(|(line, text)| format!("    Line {line}: {text}"))
+                    .unwrap_or_default();
+                format!(
+                    "    {} ({}){snippet}",
+                    entry.name,
+                    fs::format_size(entry.size, units)
+                )
+            }
             _ => format!("    {} selected", self.selection.len()),
         };
         let count = match self.drop_folder() {

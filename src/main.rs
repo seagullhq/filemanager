@@ -1,4 +1,8 @@
-// Not every part of these modules has a view in the WinUI 3 window yet.
+#![cfg_attr(
+    all(target_os = "windows", not(debug_assertions)),
+    windows_subsystem = "windows"
+)]
+
 mod audio;
 mod clipboard;
 #[allow(dead_code)]

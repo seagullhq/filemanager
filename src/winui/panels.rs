@@ -1,23 +1,26 @@
 //! Work behind the search results and the details pane.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 
-use futures::StreamExt;
-use futures::channel::mpsc::{UnboundedReceiver, unbounded};
+use futures::channel::mpsc::{Receiver, channel};
+use futures::{SinkExt, StreamExt};
 use windows_reactor::ComponentContext;
 
 use super::{FileManager, Message};
 use crate::details::{self, Details};
-use crate::fs::{self, Entry};
-use crate::search::{self, Limits, Query};
+use crate::fs;
+use crate::search::{self, Hit, Limits, Query};
 
 /// Dropping this cancels the search.
 pub struct Search {
     pub text: String,
     pub running: bool,
+    /// The first matching line of each result, when the query looks at content.
+    pub snippets: HashMap<PathBuf, (u64, String)>,
     cancelled: Arc<AtomicBool>,
 }
 
@@ -51,7 +54,7 @@ impl Drop for Pane {
     }
 }
 
-pub type Batches = UnboundedReceiver<Vec<Entry>>;
+pub type Batches = Receiver<Vec<Hit>>;
 
 /// Waits for the next results off the UI thread.
 fn next_batch(generation: u64, mut batches: Batches, context: &ComponentContext<FileManager>) {
@@ -107,8 +110,10 @@ impl FileManager {
             content_bytes: settings.content_limit_mb << 20,
             include_hidden: settings.show_hidden || settings.search_hidden,
             include_system: settings.show_system,
+            skip_common: settings.search_skip_common,
         };
-        let (sender, batches) = unbounded();
+        // Bounded: a slow UI holds the walk back instead of piling up results.
+        let (mut sender, batches) = channel(4);
         let cancelled = Arc::new(AtomicBool::new(false));
         let flag = cancelled.clone();
         let root = self.current.clone();
@@ -123,7 +128,7 @@ impl FileManager {
         // A thread of its own: walking a large tree takes long.
         std::thread::spawn(move || {
             search::run_with_tags(&root, &query, limits, &flag, &tags, |batch| {
-                sender.unbounded_send(batch).ok();
+                futures::executor::block_on(sender.send(batch)).ok();
             });
         });
         // Replaces any folder load or earlier search.
@@ -135,6 +140,7 @@ impl FileManager {
         self.search = Some(Search {
             text,
             running: true,
+            snippets: HashMap::new(),
             cancelled,
         });
         self.apply_filter();
@@ -144,7 +150,7 @@ impl FileManager {
     pub(super) fn found(
         &mut self,
         generation: u64,
-        next: Option<(Vec<Entry>, Batches)>,
+        next: Option<(Vec<Hit>, Batches)>,
         context: &ComponentContext<Self>,
     ) {
         if generation != self.generation {
@@ -152,7 +158,16 @@ impl FileManager {
         }
         match next {
             Some((batch, batches)) => {
-                Arc::make_mut(&mut self.entries).extend(batch);
+                let mut entries = Vec::with_capacity(batch.len());
+                for hit in batch {
+                    if let (Some(snippet), Some(search)) = (hit.snippet, &mut self.search) {
+                        search.snippets.insert(hit.entry.path.clone(), snippet);
+                    }
+                    entries.push(hit.entry);
+                }
+                Arc::make_mut(&mut self.entries).extend(entries);
+                // ponytail: full sort per batch; the stable sort sees the sorted
+                // prefix as one run, so this is close to a merge.
                 self.resort();
                 next_batch(generation, batches, context);
             }

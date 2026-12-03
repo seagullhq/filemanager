@@ -124,6 +124,8 @@ pub struct Settings {
     pub new_tab_folder: NewTabFolder,
     pub filter_match: FilterMatch,
     pub search_hidden: bool,
+    /// Search skips .git, node_modules, target and system folders.
+    pub search_skip_common: bool,
     pub auto_refresh: bool,
     pub auto_folder_sizes: bool,
     pub terminal: TerminalChoice,
@@ -212,6 +214,7 @@ impl Default for Settings {
             new_tab_folder: NewTabFolder::Current,
             filter_match: FilterMatch::Anywhere,
             search_hidden: false,
+            search_skip_common: true,
             auto_refresh: true,
             auto_folder_sizes: false,
             terminal: TerminalChoice::Automatic,

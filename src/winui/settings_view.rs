@@ -144,7 +144,7 @@ const COLUMNS: [Switch; 7] = [
     switch("Folders first", |s| &mut s.folders_first),
 ];
 
-const OPERATIONS: [Switch; 4] = [
+const OPERATIONS: [Switch; 5] = [
     risky(
         "Confirm before moving to trash",
         |s| &mut s.confirm_trash,
@@ -169,6 +169,9 @@ const OPERATIONS: [Switch; 4] = [
     ),
     switch("Quote copied paths", |s| &mut s.quote_paths),
     switch("Search hidden files", |s| &mut s.search_hidden),
+    switch("Skip .git, node_modules and target in search", |s| {
+        &mut s.search_skip_common
+    }),
 ];
 
 /// A card with the name of a setting and its control.

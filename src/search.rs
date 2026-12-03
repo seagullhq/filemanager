@@ -6,22 +6,39 @@
 //! are answered by a [`TagLookup`] that the caller provides.
 
 use std::fs;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, SystemTime};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{RecvTimeoutError, sync_channel};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, bail};
 use globset::{GlobBuilder, GlobMatcher};
+use grep_regex::{RegexMatcher, RegexMatcherBuilder};
+use grep_searcher::sinks::Lossy;
+use grep_searcher::{BinaryDetection, SearcherBuilder};
+use ignore::{WalkBuilder, WalkState};
 use jiff::civil::Date;
 use jiff::tz::TimeZone;
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
-use walkdir::WalkDir;
 
 use crate::fs::Entry;
 
 const BATCH: usize = 50;
+/// Folders full of generated or tool files, skipped when `Limits::skip_common` is set.
+const COMMON_FOLDERS: [&str; 5] = [
+    ".git",
+    "node_modules",
+    "target",
+    "$Recycle.Bin",
+    "System Volume Information",
+];
+/// Caps for the text read out of one Office document, against zip bombs.
+const MAX_ENTRY_BYTES: u64 = 16 << 20;
+const MAX_DOCUMENT_BYTES: u64 = 64 << 20;
+const SNIPPET_CHARS: usize = 200;
 
 /// Where a search stops.
 #[derive(Clone, Copy, Debug)]
@@ -31,6 +48,23 @@ pub struct Limits {
     pub content_bytes: u64,
     pub include_hidden: bool,
     pub include_system: bool,
+    /// Skips `COMMON_FOLDERS`.
+    pub skip_common: bool,
+}
+
+/// A match, with the first matching line when the query looks at content.
+pub struct Hit {
+    pub entry: Entry,
+    /// Line number (from 1) and the trimmed line.
+    pub snippet: Option<(u64, String)>,
+}
+
+/// One `content:` word. Every wanted term has to appear, no unwanted one may.
+struct ContentTerm {
+    /// Regular expression syntax; plain text is escaped.
+    pattern: String,
+    regex: Regex,
+    unwanted: bool,
 }
 
 /// Answers whether a path carries a tag. The caller owns the tag storage.
@@ -62,7 +96,9 @@ pub struct Query {
     modified_from: Option<SystemTime>,
     /// Modified before this time.
     modified_until: Option<SystemTime>,
-    content: Option<String>,
+    content: Vec<ContentTerm>,
+    /// All content terms in one pattern, so a file is read once.
+    matcher: Option<RegexMatcher>,
     /// Lower-case tag names. Each one has to be present.
     tags: Vec<String>,
 }
@@ -184,8 +220,22 @@ impl Query {
                 let days: u64 = unquote(days).parse().context("days: needs a number")?;
                 let age = Duration::from_secs(days.saturating_mul(24 * 60 * 60));
                 query.narrow_from(SystemTime::now().checked_sub(age));
-            } else if let Some(content) = raw.strip_prefix("content:") {
-                query.content = Some(unquote(content).to_lowercase());
+            } else if let Some((unwanted, content)) = raw
+                .strip_prefix("-content:")
+                .map(|c| (true, c))
+                .or_else(|| raw.strip_prefix("content:").map(|c| (false, c)))
+            {
+                let content = unquote(content);
+                let pattern = match content.strip_prefix("re:") {
+                    Some(pattern) => pattern.to_string(),
+                    None => regex::escape(&content),
+                };
+                let regex = RegexBuilder::new(&pattern).case_insensitive(true).build()?;
+                query.content.push(ContentTerm {
+                    pattern,
+                    regex,
+                    unwanted,
+                });
             } else if let Some(tag) = raw.strip_prefix("tag:") {
                 let tag = unquote(tag).to_lowercase();
                 if tag.is_empty() {
@@ -216,6 +266,19 @@ impl Query {
         if query.is_empty_request(text) {
             bail!("Type something to search for");
         }
+        if !query.content.is_empty() {
+            let pattern = query
+                .content
+                .iter()
+                .map(|term| format!("(?:{})", term.pattern))
+                .collect::<Vec<_>>()
+                .join("|");
+            query.matcher = Some(
+                RegexMatcherBuilder::new()
+                    .case_insensitive(true)
+                    .build(&pattern)?,
+            );
+        }
         Ok(query)
     }
 
@@ -242,10 +305,11 @@ impl Query {
                 && self.max_size.is_none()
                 && self.modified_from.is_none()
                 && self.modified_until.is_none()
-                && self.content.is_none()
+                && self.content.is_empty()
                 && self.tags.is_empty())
     }
 
+    /// `None` when the item does not match; otherwise the first matching line, if any.
     fn matches(
         &self,
         path: &Path,
@@ -253,7 +317,8 @@ impl Query {
         metadata: &fs::Metadata,
         content_limit: u64,
         tags: &dyn TagLookup,
-    ) -> bool {
+        cancelled: &AtomicBool,
+    ) -> Option<Option<(u64, String)>> {
         let lower = name.to_lowercase();
         let names = self.names.iter().all(|wanted| match wanted {
             Name::Contains(part) => lower.contains(part),
@@ -264,8 +329,8 @@ impl Query {
         let wants_file = self.extension.is_some()
             || self.min_size.is_some()
             || self.max_size.is_some()
-            || self.content.is_some();
-        names
+            || !self.content.is_empty();
+        let described = names
             && (!wants_file || metadata.is_file())
             && self.extension.as_ref().is_none_or(|wanted| {
                 path.extension()
@@ -274,9 +339,22 @@ impl Query {
             && self.min_size.is_none_or(|size| metadata.len() > size)
             && self.max_size.is_none_or(|size| metadata.len() < size)
             && self.date_matches(metadata)
-            && self.tags.iter().all(|tag| tags.has_tag(path, tag))
-            // Last, because it reads the file.
-            && self.content.as_ref().is_none_or(|text| contains_text(path, metadata, text, content_limit))
+            && self.tags.iter().all(|tag| tags.has_tag(path, tag));
+        if !described {
+            return None;
+        }
+        // Last, because it reads the file.
+        match &self.matcher {
+            None => Some(None),
+            Some(matcher) => find_content(
+                path,
+                metadata,
+                &self.content,
+                matcher,
+                content_limit,
+                cancelled,
+            ),
+        }
     }
 
     fn date_matches(&self, metadata: &fs::Metadata) -> bool {
@@ -291,71 +369,300 @@ impl Query {
     }
 }
 
-fn contains_text(path: &Path, metadata: &fs::Metadata, wanted: &str, limit: u64) -> bool {
-    metadata.len() <= limit
-        && fs::read(path).is_ok_and(|bytes| {
-            // A zero byte marks a binary file.
-            !bytes.contains(&0)
-                && String::from_utf8_lossy(&bytes)
-                    .to_lowercase()
-                    .contains(wanted)
-        })
+/// Placeholders of cloud files (OneDrive and others): reading them would
+/// download them, so their content is never searched.
+#[cfg(windows)]
+fn is_cloud_placeholder(metadata: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+    const RECALL_ON_OPEN: u32 = 0x0004_0000;
+    const OFFLINE: u32 = 0x0000_1000;
+    metadata.file_attributes() & (RECALL_ON_DATA_ACCESS | RECALL_ON_OPEN | OFFLINE) != 0
 }
 
-/// Walks `root` and passes the matches to `found` in batches. Links are not
-/// followed and unreadable folders are skipped. `tags` answers the `tag:` words.
+#[cfg(not(windows))]
+fn is_cloud_placeholder(_: &fs::Metadata) -> bool {
+    false
+}
+
+/// Opens for reading without locking other programs out of the file.
+fn open_shared(path: &Path) -> io::Result<fs::File> {
+    let mut options = fs::File::options();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
+        options.share_mode(0x7);
+    }
+    options.open(path)
+}
+
+/// Stops reading a large file as soon as the search is cancelled.
+struct Cancellable<'a, R> {
+    inner: R,
+    cancelled: &'a AtomicBool,
+}
+
+impl<R: Read> Read for Cancellable<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.cancelled.load(Ordering::Relaxed) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+        }
+        self.inner.read(buf)
+    }
+}
+
+/// Searches the text of a file for the content terms. Files with a byte order
+/// mark are decoded (UTF-16 is common on Windows); other files are read as
+/// UTF-8, and a zero byte marks them as binary.
+fn find_content(
+    path: &Path,
+    metadata: &fs::Metadata,
+    terms: &[ContentTerm],
+    matcher: &RegexMatcher,
+    limit: u64,
+    cancelled: &AtomicBool,
+) -> Option<Option<(u64, String)>> {
+    if metadata.len() > limit || is_cloud_placeholder(metadata) {
+        return None;
+    }
+    let mut searcher = SearcherBuilder::new()
+        .binary_detection(BinaryDetection::quit(0))
+        .line_number(true)
+        .build();
+    let mut seen = vec![false; terms.len()];
+    let mut first = None;
+    let any_unwanted = terms.iter().any(|t| t.unwanted);
+    let sink = Lossy(|line_number, line: &str| {
+        for (term, seen) in terms.iter().zip(&mut seen) {
+            if term.regex.is_match(line) {
+                *seen = true;
+                if !term.unwanted && first.is_none() {
+                    let text: String = line.trim().chars().take(SNIPPET_CHARS).collect();
+                    first = Some((line_number, text));
+                }
+            }
+        }
+        let refused = terms.iter().zip(&seen).any(|(t, s)| t.unwanted && *s);
+        let complete = !any_unwanted && seen.iter().all(|s| *s);
+        Ok(!refused && !complete && !cancelled.load(Ordering::Relaxed))
+    });
+    let result = match office_text(path, cancelled) {
+        Some(text) => searcher.search_slice(matcher, text?.as_bytes(), sink),
+        None => {
+            let file = open_shared(path).ok()?;
+            let reader = Cancellable {
+                inner: file.take(limit),
+                cancelled,
+            };
+            searcher.search_reader(matcher, reader, sink)
+        }
+    };
+    // ponytail: a binary file stops the search quietly, so `-content:` alone can
+    // match it; check the first bytes for zeros if that ever matters.
+    if result.is_err() || cancelled.load(Ordering::Relaxed) {
+        return None;
+    }
+    let wanted = terms.iter().zip(&seen).all(|(t, s)| t.unwanted != *s);
+    wanted.then_some(first)
+}
+
+/// The text of an Office or OpenDocument file, or `None` for other files.
+/// `Some(None)` means the document could not be read.
+fn office_text(path: &Path, cancelled: &AtomicBool) -> Option<Option<String>> {
+    let extension = path.extension()?.to_string_lossy().to_lowercase();
+    let parts: fn(&str) -> bool = match extension.as_str() {
+        "docx" | "docm" => |name| name == "word/document.xml",
+        "xlsx" | "xlsm" => |name| name == "xl/sharedStrings.xml",
+        "pptx" | "pptm" => |name| name.starts_with("ppt/slides/slide") && name.ends_with(".xml"),
+        "odt" | "ods" | "odp" => |name| name == "content.xml",
+        _ => return None,
+    };
+    Some(read_office(path, parts, cancelled))
+}
+
+fn read_office(path: &Path, parts: fn(&str) -> bool, cancelled: &AtomicBool) -> Option<String> {
+    let mut archive = zip::ZipArchive::new(open_shared(path).ok()?).ok()?;
+    let mut text = String::new();
+    let mut total = 0;
+    for index in 0..archive.len() {
+        if cancelled.load(Ordering::Relaxed) || total >= MAX_DOCUMENT_BYTES {
+            break;
+        }
+        let entry = archive.by_index(index).ok()?;
+        if !entry.name().is_ok_and(|name| parts(&name)) {
+            continue;
+        }
+        // Reads at most this much, whatever the entry claims about its size.
+        let cap = MAX_ENTRY_BYTES.min(MAX_DOCUMENT_BYTES - total);
+        let mut xml = String::new();
+        entry.take(cap).read_to_string(&mut xml).ok()?;
+        total += xml.len() as u64;
+        text.push_str(&xml_text(&xml));
+        text.push('\n');
+    }
+    Some(text)
+}
+
+/// Drops the markup of an Office XML part. Paragraphs end lines, so matches
+/// have line numbers; words split across runs join up again.
+fn xml_text(xml: &str) -> String {
+    let mut text = String::with_capacity(xml.len() / 4);
+    let mut rest = xml;
+    while let Some(start) = rest.find('<') {
+        text.push_str(&rest[..start]);
+        let Some(end) = rest[start..].find('>') else {
+            break;
+        };
+        let tag = &rest[start + 1..start + end];
+        if matches!(
+            tag,
+            "/w:p" | "/a:p" | "/si" | "/text:p" | "/text:h" | "w:tab/" | "w:br/"
+        ) {
+            text.push('\n');
+        }
+        rest = &rest[start + end + 1..];
+    }
+    text.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
+/// Runs the rest of the calling thread's work with low CPU and I/O priority.
+#[cfg(windows)]
+fn lower_priority() {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN,
+    };
+    // SAFETY: the pseudo handle of the current thread is always valid.
+    unsafe {
+        SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
+    }
+}
+
+#[cfg(not(windows))]
+fn lower_priority() {}
+
+/// Walks `root` on several threads and passes the matches to `found` in
+/// batches. Links are not followed and unreadable folders are skipped. `tags`
+/// answers the `tag:` words.
 pub fn run_with_tags(
     root: &Path,
     query: &Query,
     limits: Limits,
     cancelled: &Arc<AtomicBool>,
-    tags: &dyn TagLookup,
-    mut found: impl FnMut(Vec<Entry>),
+    tags: &(dyn TagLookup + Sync),
+    mut found: impl FnMut(Vec<Hit>),
 ) {
-    let mut batch = Vec::new();
-    let mut count = 0;
-    let mut last_sent = std::time::Instant::now();
-    let walker = WalkDir::new(root).min_depth(1).into_iter();
-    for item in walker.filter_entry(|item| {
-        item.metadata().map_or(true, |m| {
+    let walker = WalkBuilder::new(root)
+        .standard_filters(false)
+        .follow_links(false)
+        .filter_entry(move |item| {
             let name = item.file_name().to_string_lossy();
-            (limits.include_hidden || !crate::fs::is_hidden(&name, &m))
-                && (limits.include_system || !crate::fs::is_system(&m))
+            if limits.skip_common
+                && item.file_type().is_some_and(|t| t.is_dir())
+                && COMMON_FOLDERS.iter().any(|c| name.eq_ignore_ascii_case(c))
+            {
+                return false;
+            }
+            item.metadata().map_or(true, |m| {
+                (limits.include_hidden || !crate::fs::is_hidden(&name, &m))
+                    && (limits.include_system || !crate::fs::is_system(&m))
+            })
         })
-    }) {
-        if cancelled.load(Ordering::Relaxed) || count >= limits.results {
-            break;
-        }
-        let Ok(item) = item else { continue };
-        let Ok(metadata) = item.metadata() else {
-            continue;
-        };
-        let name = item.file_name().to_string_lossy();
-        if query.matches(item.path(), &name, &metadata, limits.content_bytes, tags) {
-            batch.push(Entry {
-                // Shows where the match is.
-                name: relative(item.path(), root),
-                path: item.path().to_path_buf(),
-                is_dir: metadata.is_dir(),
-                is_hidden: crate::fs::is_hidden(&name, &metadata),
-                is_system: crate::fs::is_system(&metadata),
-                is_link: metadata.is_symlink(),
-                is_broken: false,
-                size: metadata.len(),
-                modified: metadata.modified().ok(),
-                created: metadata.created().ok(),
+        .build_parallel();
+    let (sender, hits) = sync_channel::<Hit>(1024);
+    let count = AtomicUsize::new(0);
+    let (cancelled, count) = (&**cancelled, &count);
+    // `move`, so the receiver is dropped (and blocked walkers stop) before the join.
+    std::thread::scope(move |scope| {
+        scope.spawn(move || {
+            walker.run(|| {
+                let sender = sender.clone();
+                let mut lowered = false;
+                Box::new(move |item| {
+                    if !lowered {
+                        lower_priority();
+                        lowered = true;
+                    }
+                    if cancelled.load(Ordering::Relaxed)
+                        || count.load(Ordering::Relaxed) >= limits.results
+                    {
+                        return WalkState::Quit;
+                    }
+                    let Ok(item) = item else {
+                        return WalkState::Continue;
+                    };
+                    if item.depth() == 0 {
+                        return WalkState::Continue;
+                    }
+                    let Ok(metadata) = item.metadata() else {
+                        return WalkState::Continue;
+                    };
+                    let name = item.file_name().to_string_lossy();
+                    let Some(snippet) = query.matches(
+                        item.path(),
+                        &name,
+                        &metadata,
+                        limits.content_bytes,
+                        tags,
+                        cancelled,
+                    ) else {
+                        return WalkState::Continue;
+                    };
+                    if count.fetch_add(1, Ordering::Relaxed) >= limits.results {
+                        return WalkState::Quit;
+                    }
+                    let path = dunce::simplified(item.path()).to_path_buf();
+                    let entry = Entry {
+                        // Shows where the match is.
+                        name: relative(&path, dunce::simplified(root)),
+                        is_dir: metadata.is_dir(),
+                        is_hidden: crate::fs::is_hidden(&name, &metadata),
+                        is_system: crate::fs::is_system(&metadata),
+                        is_link: metadata.is_symlink(),
+                        is_broken: false,
+                        size: metadata.len(),
+                        modified: metadata.modified().ok(),
+                        created: metadata.created().ok(),
+                        path,
+                    };
+                    match sender.send(Hit { entry, snippet }) {
+                        Ok(()) => WalkState::Continue,
+                        Err(_) => WalkState::Quit,
+                    }
+                })
             });
-            count += 1;
+        });
+        let mut batch = Vec::new();
+        let mut last_sent = Instant::now();
+        loop {
+            let done = match hits.recv_timeout(Duration::from_millis(200)) {
+                Ok(hit) => {
+                    batch.push(hit);
+                    false
+                }
+                Err(RecvTimeoutError::Timeout) => false,
+                Err(RecvTimeoutError::Disconnected) => true,
+            };
+            if cancelled.load(Ordering::Relaxed) {
+                // Dropping the receiver stops the walkers.
+                return;
+            }
+            let due =
+                done || batch.len() >= BATCH || last_sent.elapsed() > Duration::from_millis(200);
+            if due && !batch.is_empty() {
+                found(std::mem::take(&mut batch));
+                last_sent = Instant::now();
+            }
+            if done {
+                return;
+            }
         }
-        let due = batch.len() >= BATCH || last_sent.elapsed() > Duration::from_millis(200);
-        if due && !batch.is_empty() {
-            found(std::mem::take(&mut batch));
-            last_sent = std::time::Instant::now();
-        }
-    }
-    if !batch.is_empty() {
-        found(batch);
-    }
+    });
 }
 
 fn relative(path: &Path, root: &Path) -> String {
@@ -462,6 +769,7 @@ mod tests {
             content_bytes: 1 << 20,
             include_hidden,
             include_system: false,
+            skip_common: true,
         }
     }
 
@@ -474,7 +782,12 @@ mod tests {
         search_with(root, text, hidden, &no_tags)
     }
 
-    fn search_with(root: &Path, text: &str, hidden: bool, tags: &dyn TagLookup) -> Vec<String> {
+    fn search_with(
+        root: &Path,
+        text: &str,
+        hidden: bool,
+        tags: &(dyn TagLookup + Sync),
+    ) -> Vec<String> {
         let mut names = Vec::new();
         run_with_tags(
             root,
@@ -482,7 +795,13 @@ mod tests {
             limits(hidden),
             &Arc::default(),
             tags,
-            |batch| names.extend(batch.into_iter().map(|e| e.name.replace('\\', "/"))),
+            |batch| {
+                names.extend(
+                    batch
+                        .into_iter()
+                        .map(|hit| hit.entry.name.replace('\\', "/")),
+                )
+            },
         );
         names.sort();
         names
@@ -547,6 +866,7 @@ mod tests {
         for text in [
             "",
             "re:(",
+            "content:re:(",
             "size:>big",
             "days:x",
             "after:2026-13-01",
@@ -682,5 +1002,105 @@ mod tests {
         saved.remove("office").unwrap();
         assert!(saved.remove("office").is_err());
         assert_eq!(saved.items().len(), 1);
+    }
+    #[test]
+    fn content_terms_combine_and_decode_utf16() {
+        let root = temp_root("content");
+        fs::write(root.join("both.txt"), "alpha\nbeta 42\n").unwrap();
+        fs::write(root.join("alpha.txt"), "alpha only\n").unwrap();
+        let utf16: Vec<u8> = [0xFF, 0xFE]
+            .into_iter()
+            .chain("hello wide".encode_utf16().flat_map(u16::to_le_bytes))
+            .collect();
+        fs::write(root.join("wide.txt"), utf16).unwrap();
+        let utf16be: Vec<u8> = [0xFE, 0xFF]
+            .into_iter()
+            .chain("big wide".encode_utf16().flat_map(u16::to_be_bytes))
+            .collect();
+        fs::write(root.join("big.txt"), utf16be).unwrap();
+
+        assert_eq!(
+            search(&root, "content:alpha content:beta", false),
+            ["both.txt"]
+        );
+        assert_eq!(
+            search(&root, "content:alpha -content:beta", false),
+            ["alpha.txt"]
+        );
+        assert_eq!(search(&root, "content:re:\\d+", false), ["both.txt"]);
+        assert_eq!(search(&root, "content:\"hello wide\"", false), ["wide.txt"]);
+        assert_eq!(search(&root, "content:BIG", false), ["big.txt"]);
+        fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn hits_carry_the_first_matching_line() {
+        let root = temp_root("snippet");
+        fs::write(root.join("a.txt"), "one\n  two needle  \nneedle again\n").unwrap();
+        let mut hits = Vec::new();
+        run_with_tags(
+            &root,
+            &Query::parse("content:needle").unwrap(),
+            limits(false),
+            &Arc::default(),
+            &no_tags,
+            |batch| hits.extend(batch),
+        );
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].snippet, Some((2, "two needle".to_string())));
+        fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn common_folders_are_skipped_and_results_capped() {
+        let root = temp_root("common");
+        fs::create_dir_all(root.join("node_modules")).unwrap();
+        fs::write(root.join("node_modules/x.js"), "").unwrap();
+        for i in 0..10 {
+            fs::write(root.join(format!("f{i}.js")), "").unwrap();
+        }
+        assert_eq!(search(&root, "*.js", false).len(), 10);
+        let mut few = limits(false);
+        few.results = 3;
+        let mut count = 0;
+        run_with_tags(
+            &root,
+            &Query::parse("*.js").unwrap(),
+            few,
+            &Arc::default(),
+            &no_tags,
+            |batch| count += batch.len(),
+        );
+        assert_eq!(count, 3);
+        fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn office_documents_are_searched() {
+        use std::io::Write;
+        let root = temp_root("office");
+        let file = fs::File::create(root.join("letter.docx")).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        zip.start_file(
+            "word/document.xml",
+            zip::write::SimpleFileOptions::default(),
+        )
+        .unwrap();
+        zip.write_all(b"<w:p><w:r><w:t>Hel</w:t></w:r><w:r><w:t>lo &amp; bye</w:t></w:r></w:p>")
+            .unwrap();
+        zip.finish().unwrap();
+        assert_eq!(
+            search(&root, "content:\"hello & bye\"", false),
+            ["letter.docx"]
+        );
+        fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn xml_text_keeps_words_and_lines() {
+        assert_eq!(
+            xml_text("<a:p><a:t>x&lt;y</a:t></a:p><a:p>z</a:p>"),
+            "x<y\nz\n"
+        );
     }
 }

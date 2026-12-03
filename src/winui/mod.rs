@@ -127,7 +127,7 @@ pub enum Message {
     DriveInfo(PathBuf, Option<DriveInfo>),
     Search,
     EndSearch,
-    Found(u64, Option<(Vec<Entry>, Batches)>),
+    Found(u64, Option<(Vec<crate::search::Hit>, Batches)>),
     DetailsLoaded(PathBuf, Result<Details, String>),
     FolderSized(PathBuf, Option<(u64, u64)>),
     Checksum(PathBuf, String),
