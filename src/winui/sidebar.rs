@@ -7,13 +7,16 @@ use windows_reactor::*;
 
 use super::commands::Command;
 use super::tabs::folder_label;
-use super::theme::brush;
-use super::view::{Context, chosen, ghost, tool};
+use super::theme::{CONTROL_HEIGHT_MD, CONTROL_HEIGHT_SM, SPACE_SM, SPACE_XS, brush};
+use super::ui::{edged, ellipsis, heading, list_button, selected, tool, usage_bar};
+use super::view::Context;
 use super::{FileManager, Message, icons};
 
-const ROW_HEIGHT: f64 = 30.0;
+const ROW_HEIGHT: f64 = CONTROL_HEIGHT_MD;
 /// A drive also shows how full it is.
-const DRIVE_HEIGHT: f64 = 36.0;
+const DRIVE_HEIGHT: f64 = 44.0;
+/// The pill that marks the shown folder.
+const PILL_HEIGHT: f64 = 16.0;
 /// The sidebar lists only the newest recent folders; the rest would hide them.
 const SHOWN_RECENT: usize = 5;
 
@@ -40,13 +43,13 @@ struct Item {
 }
 
 impl FileManager {
-    /// The mark of the active row, an icon and a name.
+    /// An icon and a name; the active row stands out.
     fn row_button(&self, item: Item) -> (Button, View) {
         let palette = self.palette();
-        let (mark, color) = if item.active {
-            (palette.accent, palette.accent)
+        let (color, weight) = if item.active {
+            (palette.accent, FontWeight::SEMI_BOLD)
         } else {
-            (Color::transparent(), palette.muted)
+            (palette.muted, FontWeight::NORMAL)
         };
         let height = if item.used.is_some() {
             DRIVE_HEIGHT
@@ -54,51 +57,46 @@ impl FileManager {
             ROW_HEIGHT
         };
         let width = f64::from(self.store.get().sidebar_width.clamp(140, 400));
-        // The width left beside the mark, the icon and the paddings.
-        let text_width = width - 74.0;
-        let name = TextBlock::new()
+        // The width left beside the icon and the paddings.
+        let text_width = width - 66.0;
+        let name = ellipsis()
             // The padding of the button leaves a pixel too little for a line.
             .margin(Thickness::xy(0.0, -2.0))
-            .max_lines(1)
-            .text_trimming(TextTrimming::CharacterEllipsis)
+            .font_weight(weight)
             .text(item.label);
         let text: View = match item.used {
             None => name.width(text_width).into(),
-            Some(used) => StackPanel::new().width(text_width).spacing(3.0).children((
-                name,
-                Border::new()
-                    .height(3.0)
-                    .corner_radius(CornerRadius::uniform(1.5))
-                    .background(brush(palette.input))
-                    .content(
-                        Border::new()
-                            .width(text_width * used.clamp(0.0, 1.0))
-                            .horizontal_alignment(HorizontalAlignment::Left)
-                            .corner_radius(CornerRadius::uniform(1.5))
-                            .background(brush(palette.accent)),
-                    ),
-            )),
+            Some(used) => StackPanel::new()
+                .width(text_width)
+                .spacing(SPACE_XS)
+                .children((
+                    name,
+                    usage_bar(Border::new(), text_width, 4.0, used, &palette),
+                )),
         };
         let content = StackPanel::new()
             .orientation(Orientation::Horizontal)
-            .spacing(8.0)
+            .spacing(SPACE_SM)
             .children((
-                Border::new()
-                    .width(3.0)
-                    .height(14.0)
-                    .corner_radius(CornerRadius::uniform(1.5))
-                    .vertical_alignment(VerticalAlignment::Center)
-                    .background(brush(mark)),
                 icons::show(item.icon, color, 16.0),
                 Border::new()
                     .vertical_alignment(VerticalAlignment::Center)
                     .content(text),
             ));
-        let button = ghost(&palette)
-            .height(height)
-            .horizontal_alignment(HorizontalAlignment::Stretch)
-            .horizontal_content_alignment(HorizontalAlignment::Left);
+        let button = list_button(&palette, height);
         (button, content)
+    }
+
+    /// The surface and the pill of the active row or button.
+    fn marked(&self, active: bool, button: impl Into<View>) -> View {
+        let palette = self.palette();
+        selected(
+            active,
+            palette.sidebar_active,
+            palette.accent,
+            PILL_HEIGHT,
+            button,
+        )
     }
 
     /// A row that opens a folder.
@@ -122,10 +120,10 @@ impl FileManager {
             .on_click(context.callback(move |()| Message::Go(target.clone())))
             .content(content);
         if path.as_os_str().is_empty() {
-            return chosen(active, self.palette().sidebar_active, button);
+            return self.marked(active, button);
         }
         let button = button.tooltip(path.display().to_string());
-        let surface = chosen(active, self.palette().sidebar_active, button);
+        let surface = self.marked(active, button);
         let mut menu = vec![
             Some(Command::Open),
             Some(Command::OpenInNewTab),
@@ -165,27 +163,23 @@ impl FileManager {
         } else {
             icons::CHEVRON_DOWN
         };
-        let heading = ghost(&palette)
-            .height(26.0)
-            .margin(Thickness::new(0.0, 6.0, 0.0, 0.0))
-            .horizontal_alignment(HorizontalAlignment::Stretch)
-            .horizontal_content_alignment(HorizontalAlignment::Left)
+        let toggle = list_button(&palette, CONTROL_HEIGHT_SM)
+            .margin(Thickness::new(0.0, SPACE_SM, 0.0, 0.0))
             .on_click(context.callback(move |()| Message::ToggleSection(title)))
             .content(
                 StackPanel::new()
                     .orientation(Orientation::Horizontal)
                     .spacing(6.0)
                     .children((
-                        TextBlock::new()
+                        heading()
                             .vertical_alignment(VerticalAlignment::Center)
                             .font_size(12.0)
-                            .font_weight(FontWeight::SEMI_BOLD)
-                            .foreground(brush(palette.muted))
+                            .foreground(brush(palette.text_tertiary))
                             .text(title),
-                        icons::show(arrow, palette.muted, 12.0),
+                        icons::show(arrow, palette.text_tertiary, 12.0),
                     )),
             );
-        items.push(KeyedView::new(format!("heading {title}"), heading));
+        items.push(KeyedView::new(format!("heading {title}"), toggle));
         if !closed {
             items.extend(
                 rows.into_iter()
@@ -233,19 +227,19 @@ impl FileManager {
         self.side_frame(
             Grid::new()
                 .rows([GridLength::Auto, GridLength::STAR, GridLength::Auto])
-                .margin(Thickness::xy(0.0, 8.0))
+                .margin(Thickness::xy(0.0, SPACE_SM))
                 .children((
                     centred(0, self.leading_button(context)),
-                    centred(2, chosen(self.settings_open, palette.active, settings)),
+                    centred(2, self.marked(self.settings_open, settings)),
                 )),
         )
     }
 
     /// The surface of the sidebar, with the line beside it.
     fn side_frame(&self, content: impl Into<View>) -> View {
-        Border::new()
-            .border_brush(brush(self.palette().border))
-            .border_thickness(Thickness::new(0.0, 0.0, 1.0, 0.0))
+        let palette = self.palette();
+        edged(palette.subtle_border, Thickness::new(0.0, 0.0, 1.0, 0.0))
+            .background(brush(palette.surface))
             .content(content)
     }
 
@@ -337,15 +331,13 @@ impl FileManager {
                         .content(self.leading_button(context)),
                     ScrollViewer::new().grid_row(1).content(
                         StackPanel::new()
-                            .spacing(1.0)
+                            .spacing(2.0)
                             .margin(Thickness::new(8.0, 0.0, 8.0, 8.0))
                             .keyed_children(items),
                     ),
-                    Border::new()
+                    edged(palette.subtle_border, Thickness::new(0.0, 1.0, 0.0, 0.0))
                         .grid_row(2)
                         .padding(Thickness::xy(8.0, 6.0))
-                        .border_brush(brush(palette.border))
-                        .border_thickness(Thickness::new(0.0, 1.0, 0.0, 0.0))
                         .content(open_settings),
                 )),
         )

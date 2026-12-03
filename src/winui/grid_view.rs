@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 use windows_reactor::*;
 
 use super::icons;
-use super::theme::{Palette, brush};
+use super::theme::{Palette, RADIUS_LG, brush};
+use super::ui::selectable_row;
 use super::view::Context;
 use super::{FileManager, Message};
 use crate::fs::Entry;
@@ -36,8 +37,11 @@ impl FileManager {
         context: &Context,
         width: f64,
         mode: ViewMode,
-        thumbs: &HashMap<PathBuf, Vec<u8>>,
+        thumbs: &HashMap<PathBuf, EncodedImage>,
     ) -> View {
+        if let Some(empty) = self.empty_listing() {
+            return empty;
+        }
         let palette = self.palette();
         let grid = mode == ViewMode::Grid;
         let per_row = if grid {
@@ -84,14 +88,14 @@ impl FileManager {
         palette: &Palette,
         entry: &Entry,
         mode: ViewMode,
-        thumbs: &HashMap<PathBuf, Vec<u8>>,
+        thumbs: &HashMap<PathBuf, EncodedImage>,
     ) -> KeyedView {
         let grid = mode == ViewMode::Grid;
         let colored = self.store.get().colored_icons;
         let selected = self.selection.contains(&entry.path);
         let picture: View = match thumbs.get(&entry.path) {
-            Some(bytes) if grid && !entry.is_dir => Image::new()
-                .source_data(EncodedImage::new(bytes.clone()))
+            Some(image) if grid && !entry.is_dir => Image::new()
+                .source_data(image.clone())
                 .width(THUMBNAIL)
                 .height(THUMBNAIL)
                 .into(),
@@ -119,26 +123,23 @@ impl FileManager {
                 .spacing(10.0)
                 .children((picture, name))
         };
-        let sender = context.sender();
-        let path = entry.path.clone();
         let (width, height) = if grid {
             (TILE_WIDTH, TILE_HEIGHT)
         } else {
             (self.width.max(240.0) - 2.0 * INSET - GAP, ROW_HEIGHT)
         };
-        let tile = Border::new()
-            .width(width)
-            .height(height)
-            .padding(Thickness::xy(6.0, 4.0))
-            .corner_radius(CornerRadius::uniform(4.0))
-            .background(brush(if selected {
-                palette.active
-            } else {
-                Color::transparent()
-            }))
-            .on_pointer_pressed(move |pointer: PointerEventInfo| {
-                sender.send(Message::Pressed(path.clone(), pointer));
-            })
+        let path = entry.path.clone();
+        let (fill, edge) = if selected {
+            (palette.accent_soft, palette.accent)
+        } else {
+            (Color::transparent(), Color::transparent())
+        };
+        // The line is always there, so that selecting does not move the content.
+        let tile = selectable_row(context, palette, selected, path, width, height)
+            .corner_radius(CornerRadius::uniform(RADIUS_LG))
+            .background(brush(fill))
+            .border_brush(brush(edge))
+            .border_thickness(Thickness::uniform(1.0))
             .content(content);
         KeyedView::new(entry.path.to_string_lossy().into_owned(), tile)
     }
@@ -176,13 +177,14 @@ impl FileManager {
 impl FileManager {
     /// The selected folders, in the order they were selected.
     pub(super) fn selection_folders(&self) -> Vec<PathBuf> {
-        self.selected()
-            .into_iter()
-            .filter(|path| {
-                self.entries
-                    .iter()
-                    .any(|entry| entry.path == *path && entry.is_dir)
-            })
+        if self.drives_shown() {
+            return Vec::new();
+        }
+        self.visible
+            .iter()
+            .map(|&index| &self.entries[index])
+            .filter(|entry| entry.is_dir && self.selection.contains(&entry.path))
+            .map(|entry| entry.path.clone())
             .collect()
     }
 

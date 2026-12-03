@@ -5,25 +5,19 @@
 
 mod audio;
 mod clipboard;
-#[allow(dead_code)]
 mod compare;
 mod details;
 mod drag_out;
 mod fs;
 mod index;
-#[allow(dead_code)]
 mod library;
 mod ops;
-#[allow(dead_code)]
 mod preview;
-#[allow(dead_code)]
 mod remote;
 mod search;
-// Not wired to the UI yet.
 mod selection;
 mod settings;
 mod shell;
-#[allow(dead_code)]
 mod system;
 mod terminal;
 mod undo;

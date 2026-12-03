@@ -16,6 +16,8 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 /// The most recent files kept.
+// Library feature that the window does not offer yet.
+#[allow(dead_code)]
 pub const RECENT_LIMIT: usize = 50;
 
 /// The file format version written to disk.
@@ -219,6 +221,8 @@ impl Library {
     }
 
     /// Every path that has `tag`, in path order.
+    // Library feature that the window does not offer yet.
+    #[allow(dead_code)]
     pub fn paths_with_tag(&self, tag: &str) -> Vec<PathBuf> {
         self.tags
             .iter()
@@ -265,11 +269,15 @@ impl Library {
     // Recent files.
 
     /// Recent files, most recent first.
+    // Library feature that the window does not offer yet.
+    #[allow(dead_code)]
     pub fn recent(&self) -> Vec<PathBuf> {
         self.recent.iter().map(PathBuf::from).collect()
     }
 
     /// Moves `path` to the front of the recent files and keeps `RECENT_LIMIT`.
+    // Library feature that the window does not offer yet.
+    #[allow(dead_code)]
     pub fn note_recent(&mut self, path: &Path) {
         let text = key(path);
         self.recent.retain(|known| *known != text);
@@ -277,6 +285,8 @@ impl Library {
         self.recent.truncate(RECENT_LIMIT);
     }
 
+    // Library feature that the window does not offer yet.
+    #[allow(dead_code)]
     pub fn clear_recent(&mut self) {
         self.recent.clear();
     }
@@ -284,11 +294,15 @@ impl Library {
     // Pinned folders.
 
     /// Pinned folders in display order.
+    // Library feature that the window does not offer yet.
+    #[allow(dead_code)]
     pub fn pins(&self) -> Vec<PathBuf> {
         self.pins.iter().map(PathBuf::from).collect()
     }
 
     /// Pins `path` at the end. A folder that is already pinned keeps its place.
+    // Library feature that the window does not offer yet.
+    #[allow(dead_code)]
     pub fn pin(&mut self, path: &Path) {
         let text = key(path);
         if !self.pins.contains(&text) {
@@ -296,6 +310,8 @@ impl Library {
         }
     }
 
+    // Library feature that the window does not offer yet.
+    #[allow(dead_code)]
     pub fn unpin(&mut self, path: &Path) {
         let text = key(path);
         self.pins.retain(|known| *known != text);
@@ -303,6 +319,8 @@ impl Library {
 
     /// Moves a pin one place up. Returns `false` when it is not pinned or is
     /// already first.
+    // Library feature that the window does not offer yet.
+    #[allow(dead_code)]
     pub fn move_pin_up(&mut self, path: &Path) -> bool {
         match self.pin_index(path) {
             Some(index) if index > 0 => {
@@ -315,6 +333,8 @@ impl Library {
 
     /// Moves a pin one place down. Returns `false` when it is not pinned or is
     /// already last.
+    // Library feature that the window does not offer yet.
+    #[allow(dead_code)]
     pub fn move_pin_down(&mut self, path: &Path) -> bool {
         match self.pin_index(path) {
             Some(index) if index + 1 < self.pins.len() => {
@@ -325,6 +345,8 @@ impl Library {
         }
     }
 
+    // Library feature that the window does not offer yet.
+    #[allow(dead_code)]
     fn pin_index(&self, path: &Path) -> Option<usize> {
         let text = key(path);
         self.pins.iter().position(|known| *known == text)

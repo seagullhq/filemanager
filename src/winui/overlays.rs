@@ -3,12 +3,17 @@
 use windows_reactor::*;
 
 use super::commands::{Command, PALETTE, Target};
-use super::theme::brush;
-use super::view::{Context, ghost};
-use super::{FileManager, Message};
+use super::theme::{CONTROL_HEIGHT_MD, RADIUS_LG, SPACE_SM, SPACE_XS, brush};
+use super::ui::{caption, empty_state, input, list_button, rule, selected, surface};
+use super::view::Context;
+use super::{FileManager, Message, icons};
 
 const MENU_WIDTH: f64 = 280.0;
-const ITEM_HEIGHT: f64 = 30.0;
+const ITEM_HEIGHT: f64 = CONTROL_HEIGHT_MD;
+/// A line of one pixel with room above and below it.
+const SEPARATOR_HEIGHT: f64 = 1.0 + 2.0 * SPACE_XS;
+/// What a panel adds around its content: the padding and the line.
+const PANEL_FRAME: f64 = 2.0 * (SPACE_XS + 1.0);
 const PALETTE_WIDTH: f64 = 520.0;
 /// The matches shown at once.
 const SHOWN: usize = 10;
@@ -144,13 +149,9 @@ impl FileManager {
     /// The panel of a menu or of the palette.
     fn panel(&self, width: f64) -> Border {
         let palette = self.palette();
-        Border::new()
+        surface(RADIUS_LG, brush(palette.card), brush(palette.subtle_border))
             .width(width)
-            .padding(Thickness::uniform(4.0))
-            .corner_radius(CornerRadius::uniform(8.0))
-            .background(brush(palette.bar))
-            .border_brush(brush(palette.input))
-            .border_thickness(Thickness::uniform(1.0))
+            .padding(Thickness::uniform(SPACE_XS))
     }
 
     fn item(&self, context: &Context, command: Command, chosen: bool, palette_item: bool) -> View {
@@ -160,10 +161,7 @@ impl FileManager {
         } else {
             MENU_WIDTH
         } - 36.0;
-        let button = ghost(&palette)
-            .height(ITEM_HEIGHT)
-            .horizontal_alignment(HorizontalAlignment::Stretch)
-            .horizontal_content_alignment(HorizontalAlignment::Left)
+        let button = list_button(&palette, ITEM_HEIGHT)
             .on_click(context.callback(move |()| {
                 if palette_item {
                     Message::PaletteRun(command)
@@ -179,26 +177,30 @@ impl FileManager {
                         TextBlock::new()
                             .margin(Thickness::xy(0.0, -2.0))
                             .text(command.label()),
-                        TextBlock::new()
+                        caption(palette.text_tertiary)
                             .grid_column(1)
                             .margin(Thickness::xy(0.0, -2.0))
-                            .font_size(12.0)
-                            .foreground(brush(palette.muted))
                             .vertical_alignment(VerticalAlignment::Center)
                             .text(command.keys()),
                     )),
             );
-        super::view::chosen(chosen, palette.active, button)
+        selected(chosen, palette.accent_soft, palette.accent, 16.0, button)
     }
 
     fn context_menu(&self, context: &Context, menu: &ContextMenu) -> View {
-        let line = self.palette().border;
+        let line = self.palette().subtle_border;
         let height: f64 = menu
             .items
             .iter()
-            .map(|item| if item.is_some() { ITEM_HEIGHT } else { 9.0 })
+            .map(|item| {
+                if item.is_some() {
+                    ITEM_HEIGHT
+                } else {
+                    SEPARATOR_HEIGHT
+                }
+            })
             .sum::<f64>()
-            + 10.0;
+            + PANEL_FRAME;
         // Kept inside the window.
         let height = height.min(self.height - 8.0);
         let x = menu.x.min(self.width - MENU_WIDTH - 4.0).max(0.0);
@@ -206,10 +208,9 @@ impl FileManager {
         let items = menu.items.iter().enumerate().map(|(index, item)| {
             let view: View = match item {
                 Some(command) => self.item(context, *command, false, false),
-                None => Border::new()
+                None => rule(line)
                     .height(1.0)
-                    .margin(Thickness::xy(0.0, 4.0))
-                    .background(brush(line))
+                    .margin(Thickness::xy(SPACE_SM, SPACE_XS))
                     .into(),
             };
             KeyedView::new(index, view)
@@ -237,19 +238,26 @@ impl FileManager {
                 let item = self.item(context, command, index == state.chosen, true);
                 KeyedView::new(command.label(), item)
             });
+        let results: View = if found.is_empty() {
+            empty_state(
+                &self.palette(),
+                icons::SEARCH_X,
+                "No matching commands",
+                "Try fewer or different words.",
+            )
+        } else {
+            StackPanel::new().keyed_children(items)
+        };
         let panel = self
             .panel(PALETTE_WIDTH)
             .horizontal_alignment(HorizontalAlignment::Center)
             .vertical_alignment(VerticalAlignment::Top)
             .margin(Thickness::new(0.0, 80.0, 0.0, 0.0))
             .content(
-                StackPanel::new().spacing(4.0).children((
-                    TextBox::new()
-                        .element_ref(&self.palette_field)
-                        .text(state.text.clone())
-                        .placeholder_text("Type a command")
-                        .on_text_changed(context.callback(Message::PaletteText)),
-                    StackPanel::new().keyed_children(items),
+                StackPanel::new().spacing(SPACE_XS).children((
+                    input(context, &state.text, "Type a command", Message::PaletteText)
+                        .element_ref(&self.palette_field),
+                    results,
                 )),
             );
         self.backdrop(context, 0x66, panel)

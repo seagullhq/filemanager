@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows_reactor::*;
 
+use super::ui::input;
 use super::view::Context;
 use super::{Confirm, FileManager, Message};
 use crate::compare::{self, Direction, PlanOptions, Status};
@@ -574,20 +575,15 @@ impl FileManager {
 
     /// The fields of the tag editor.
     pub(super) fn library_fields(&self, context: &Context) -> View {
-        let tags_sender = context.sender();
-        let comment_sender = context.sender();
-        let tags = TextBox::new()
-            .text(self.draft_tags.clone())
-            .placeholder_text("Tags, separated by commas")
-            .on_text_changed(move |text: String| {
-                tags_sender.send(Message::Draft(true, text));
-            });
-        let comment = TextBox::new()
-            .text(self.draft_comment.clone())
-            .placeholder_text("Comment")
-            .on_text_changed(move |text: String| {
-                comment_sender.send(Message::Draft(false, text));
-            });
+        let tags = input(
+            context,
+            &self.draft_tags,
+            "Tags, separated by commas",
+            |text| Message::Draft(true, text),
+        );
+        let comment = input(context, &self.draft_comment, "Comment", |text| {
+            Message::Draft(false, text)
+        });
         StackPanel::new().spacing(8.0).children((tags, comment))
     }
 
@@ -663,20 +659,18 @@ impl FileManager {
 
     /// The fields of the server dialog: address, name and the listing.
     pub(super) fn remote_fields(&self, context: &Context) -> View {
-        let address_sender = context.sender();
-        let name_sender = context.sender();
-        let address = TextBox::new()
-            .text(self.remote_text.clone())
-            .placeholder_text("sftp://user@host/ or ftp://host/ or smb://server/share")
-            .on_text_changed(move |text: String| {
-                address_sender.send(Message::RemoteText(text));
-            });
-        let name = TextBox::new()
-            .text(self.remote_name.clone())
-            .placeholder_text("Name of a folder or file on the server")
-            .on_text_changed(move |text: String| {
-                name_sender.send(Message::RemoteName(text));
-            });
+        let address = input(
+            context,
+            &self.remote_text,
+            "sftp://user@host/ or ftp://host/ or smb://server/share",
+            Message::RemoteText,
+        );
+        let name = input(
+            context,
+            &self.remote_name,
+            "Name of a folder or file on the server",
+            Message::RemoteName,
+        );
         let listing = ScrollViewer::new().max_height(300.0).content(
             TextBlock::new()
                 .text(self.remote_listing.clone())
@@ -711,13 +705,12 @@ fn listing(browser: &Browser) -> String {
 impl FileManager {
     /// The name box of the saved search dialog.
     pub(super) fn saved_search_view(&self, context: &Context) -> View {
-        let sender = context.sender();
-        let name = TextBox::new()
-            .text(self.search_name.clone())
-            .placeholder_text("Name of a saved search")
-            .on_text_changed(move |text: String| {
-                sender.send(Message::SearchName(text));
-            });
+        let name = input(
+            context,
+            &self.search_name,
+            "Name of a saved search",
+            Message::SearchName,
+        );
         name.into()
     }
 }

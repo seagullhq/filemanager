@@ -1,13 +1,9 @@
-//! Windows shell features: "Open with", associations, icons and thumbnails,
-//! ejecting drives and restoring from the Recycle Bin.
+//! Windows shell features: "Open with", thumbnails, ejecting drives and
+//! restoring from the Recycle Bin.
 //!
 //! Every function here can block, on a slow drive or in a third party shell
 //! extension, so the window should call them from a background thread.
 
-// The window does not use these modules yet.
-#![allow(dead_code)]
-
-pub mod assoc;
 pub mod eject;
 pub mod images;
 pub mod open_with;
@@ -21,9 +17,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, Result};
 use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
 use windows::Win32::System::Com::{
-    COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+    COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
 };
-use windows::core::PWSTR;
 
 /// COM initialised on the current thread for as long as this value lives.
 struct Com {
@@ -77,21 +72,6 @@ fn shell_path(path: &Path) -> Result<PathBuf> {
     match text.strip_prefix(r"\\?\") {
         Some(rest) if rest.as_bytes().get(1) == Some(&b':') => Ok(PathBuf::from(rest)),
         _ => Ok(full),
-    }
-}
-
-/// Copies a string that the shell allocated, then frees it.
-///
-/// # Safety
-///
-/// `text` must be a null terminated string from the COM task allocator, and must
-/// not be used afterwards.
-unsafe fn take_string(text: PWSTR) -> String {
-    // SAFETY: guaranteed by the caller.
-    unsafe {
-        let copy = String::from_utf16_lossy(text.as_wide());
-        CoTaskMemFree(Some(text.0.cast_const().cast()));
-        copy
     }
 }
 

@@ -13,7 +13,7 @@ const FALLBACK_WIDTH: u32 = 120;
 
 /// Moves the item at `from` so that it ends up at index `to`. `to` is clamped to the
 /// end. An out-of-range `from` returns the order unchanged.
-#[allow(dead_code)] // Called by the header drag hooks, see columns_hooks.md.
+// Called by the header drag hooks, see columns_hooks.md.
 pub fn move_column(order: &[String], from: usize, to: usize) -> Vec<String> {
     let mut moved = order.to_vec();
     if from >= moved.len() {
@@ -25,7 +25,7 @@ pub fn move_column(order: &[String], from: usize, to: usize) -> Vec<String> {
 }
 
 /// The width after a drag of `delta` pixels, kept within `MIN_WIDTH..=MAX_WIDTH`.
-#[allow(dead_code)] // Called by the header resize hooks, see columns_hooks.md.
+// Called by the header resize hooks, see columns_hooks.md.
 pub fn resize(width: u32, delta: i32) -> u32 {
     let wanted = i64::from(width) + i64::from(delta);
     wanted.clamp(i64::from(MIN_WIDTH), i64::from(MAX_WIDTH)) as u32

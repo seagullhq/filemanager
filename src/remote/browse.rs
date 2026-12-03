@@ -44,6 +44,8 @@ impl Browser {
     }
 
     /// The open folder.
+    // The remote panel does not use it yet.
+    #[allow(dead_code)]
     pub fn here(&self) -> &RemotePath {
         &self.here
     }

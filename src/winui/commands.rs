@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use windows_reactor::ComponentContext;
 
@@ -348,10 +349,8 @@ impl FileManager {
             C::Extract => return self.extract(context),
             C::InvertSelection => {
                 let order = self.order();
-                let mut selection = std::mem::take(&mut self.selection);
                 let order: Vec<_> = order.iter().map(PathBuf::as_path).collect();
-                selection.invert(&order);
-                self.selection = selection;
+                Arc::make_mut(&mut self.selection).invert(&order);
                 return;
             }
             C::ToggleHidden => Message::Change(Box::new(|s| s.show_hidden = !s.show_hidden)),
@@ -527,7 +526,7 @@ impl FileManager {
         } else if self.search.is_some() {
             self.handle(Message::EndSearch, context);
         } else {
-            self.selection.clear();
+            Arc::make_mut(&mut self.selection).clear();
         }
     }
 
@@ -551,9 +550,9 @@ impl FileManager {
         };
         let paths: Vec<_> = order.iter().map(PathBuf::as_path).collect();
         if extend {
-            self.selection.extend_to(&paths, &order[row], false);
+            Arc::make_mut(&mut self.selection).extend_to(&paths, &order[row], false);
         } else {
-            self.selection.select(&order[row]);
+            Arc::make_mut(&mut self.selection).select(&order[row]);
         }
         self.focus_later(context);
     }

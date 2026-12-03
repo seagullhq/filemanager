@@ -82,15 +82,6 @@ impl FileClipboard {
         }
     }
 
-    #[cfg(test)]
-    #[allow(dead_code)]
-    pub fn in_memory() -> Self {
-        Self {
-            system: None,
-            held: None,
-        }
-    }
-
     /// The answer says whether the system clipboard took the files.
     pub fn write(&mut self, paths: Vec<PathBuf>, cut: bool) -> oneshot::Receiver<Result<()>> {
         let (reply, answer) = oneshot::channel();
@@ -133,8 +124,11 @@ impl FileClipboard {
         }
     }
 
-    /// Whether `path` waits to be moved, to dim it in the list.
-    pub fn is_cut(&self, path: &Path) -> bool {
-        matches!(&self.held, Some((paths, true)) if paths.iter().any(|p| p == path))
+    /// The paths that wait to be moved, to dim them in the list.
+    pub fn cut_paths(&self) -> &[PathBuf] {
+        match &self.held {
+            Some((paths, true)) => paths,
+            _ => &[],
+        }
     }
 }

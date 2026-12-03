@@ -148,15 +148,6 @@ impl Audio {
         }
     }
 
-    #[cfg(test)]
-    #[allow(dead_code)]
-    pub fn silent() -> Self {
-        Self {
-            device: None,
-            state: Arc::default(),
-        }
-    }
-
     fn send(&self, command: Command) {
         if let Some(device) = &self.device {
             device.send(command).ok();

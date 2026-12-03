@@ -5,9 +5,10 @@ use std::collections::BTreeMap;
 use windows_reactor::*;
 
 use super::commands::{Command, PALETTE};
-use super::theme::brush;
-use super::view::{Context, button, ghost};
-use super::{FileManager, Message};
+use super::theme::{RADIUS_SM, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS};
+use super::ui::{self, button, empty_state, input, list_button, selected};
+use super::view::Context;
+use super::{FileManager, Message, icons};
 use crate::fs::{DateStyle, NameOrder, SizeUnits};
 use crate::settings::{
     Accent, BackspaceKey, ConflictChoice, FilterMatch, NewTabFolder, Settings, StartFolder,
@@ -177,12 +178,10 @@ const OPERATIONS: [Switch; 6] = [
 
 /// A card with the name of a setting and its control.
 fn labelled(title: &str, control: impl Into<View>) -> View {
-    Border::new()
-        .padding(Thickness::xy(16.0, 10.0))
-        .corner_radius(CornerRadius::uniform(4.0))
-        .background(Brush::from(ThemeBrush::CardBackground))
-        .border_brush(Brush::from(ThemeBrush::CardStroke))
-        .border_thickness(Thickness::uniform(1.0))
+    let fill = Brush::from(ThemeBrush::CardBackground);
+    ui::surface(RADIUS_SM, fill, Brush::from(ThemeBrush::CardStroke))
+        .padding(Thickness::xy(SPACE_LG, SPACE_MD))
+        .min_height(56.0)
         .content(
             Grid::new()
                 .columns([GridLength::STAR, GridLength::Pixel(220.0)])
@@ -279,11 +278,10 @@ fn matches(title: &str, section: &str, query: &str) -> bool {
 fn heading(title: &str) -> KeyedView {
     KeyedView::new(
         format!("heading {title}"),
-        TextBlock::new()
-            .text(title)
-            .font_size(16.0)
-            .font_weight(FontWeight::SEMI_BOLD)
-            .margin(Thickness::new(0.0, 12.0, 0.0, 4.0)),
+        ui::heading()
+            .font_size(14.0)
+            .margin(Thickness::new(0.0, SPACE_MD, 0.0, SPACE_XS))
+            .text(title),
     )
 }
 
@@ -597,7 +595,7 @@ impl FileManager {
                 &self.index_status_text(),
                 StackPanel::new()
                     .orientation(Orientation::Horizontal)
-                    .spacing(8.0)
+                    .spacing(SPACE_SM)
                     .children((
                         button(context, "Index current folder", true, || {
                             Message::IndexAddCurrent
@@ -631,32 +629,23 @@ impl FileManager {
 
         let mut list: Vec<KeyedView> = Vec::new();
         for (index, name) in SECTIONS.into_iter().enumerate() {
-            let background = if query.is_empty() && index == chosen {
-                palette.bar
-            } else {
-                Color::transparent()
-            };
-            let select = ghost(&palette)
-                .height(36.0)
-                .horizontal_alignment(HorizontalAlignment::Stretch)
-                .horizontal_content_alignment(HorizontalAlignment::Left)
+            let active = query.is_empty() && index == chosen;
+            let select = list_button(&palette, 36.0)
                 .on_click(context.callback(move |()| Message::SettingsSection(index)))
                 .content(TextBlock::new().text(name));
             list.push(KeyedView::new(
-                name,
-                Border::new()
-                    .corner_radius(CornerRadius::uniform(6.0))
-                    .background(brush(background))
-                    .content(select),
+                // Made anew for each theme: the colours of a button do not follow.
+                format!("{name} {}", palette.dark),
+                selected(active, palette.accent_soft, palette.accent, 16.0, select),
             ));
         }
         let menu = StackPanel::new()
             .spacing(2.0)
-            .margin(Thickness::new(12.0, 0.0, 4.0, 12.0))
+            .margin(Thickness::new(SPACE_MD, 0.0, SPACE_XS, SPACE_MD))
             .children((
                 StackPanel::new().spacing(2.0).keyed_children(list),
                 Border::new()
-                    .margin(Thickness::new(0.0, 16.0, 0.0, 0.0))
+                    .margin(Thickness::new(0.0, SPACE_LG, 0.0, 0.0))
                     .content(button(context, "Restore default settings", true, || {
                         Message::Ask(RESTORE)
                     })),
@@ -679,27 +668,32 @@ impl FileManager {
         if found.is_empty() {
             found.push(KeyedView::new(
                 "nothing",
-                TextBlock::new()
-                    .margin(Thickness::new(0.0, 16.0, 0.0, 0.0))
-                    .text("No setting matches the search."),
+                empty_state(
+                    &palette,
+                    icons::SEARCH_X,
+                    "No setting matches the search.",
+                    "Try fewer or shorter words.",
+                ),
             ));
         }
 
         let header = Grid::new()
             .grid_column_span(2)
             .columns([GridLength::STAR, GridLength::Pixel(280.0)])
-            .margin(Thickness::new(24.0, 16.0, 24.0, 12.0))
+            .margin(Thickness::new(SPACE_XL, SPACE_XL, SPACE_XL, SPACE_MD))
             .children((
                 TextBlock::new()
                     .font_size(28.0)
                     .font_weight(FontWeight::SEMI_BOLD)
                     .text("Settings"),
-                TextBox::new()
-                    .grid_column(1)
-                    .vertical_alignment(VerticalAlignment::Center)
-                    .text(self.settings_query.clone())
-                    .placeholder_text("Search settings")
-                    .on_text_changed(context.callback(Message::SettingsQuery)),
+                input(
+                    context,
+                    &self.settings_query,
+                    "Search settings",
+                    Message::SettingsQuery,
+                )
+                .grid_column(1)
+                .vertical_alignment(VerticalAlignment::Center),
             ));
         Grid::new()
             .rows([GridLength::Auto, GridLength::STAR])
@@ -709,8 +703,8 @@ impl FileManager {
                 Border::new().grid_row(1).content(menu),
                 ScrollViewer::new().grid_row(1).grid_column(1).content(
                     StackPanel::new()
-                        .spacing(4.0)
-                        .margin(Thickness::new(16.0, 0.0, 24.0, 32.0))
+                        .spacing(SPACE_XS)
+                        .margin(Thickness::new(SPACE_LG, 0.0, SPACE_XL, SPACE_XL))
                         .keyed_children(found),
                 ),
             ))

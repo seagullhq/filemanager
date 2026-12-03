@@ -41,10 +41,6 @@ pub struct ArchiveListing {
 }
 
 impl ArchiveListing {
-    pub fn entries(&self) -> &[ArchiveEntry] {
-        &self.entries
-    }
-
     /// The items directly in `folder`, where `""` is the top of the archive.
     /// Folders come first, then names in alphabetical order without case.
     pub fn folder(&self, folder: &str) -> Vec<FolderItem> {

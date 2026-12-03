@@ -1,11 +1,12 @@
-//! System services that the window does not use yet: permissions, elevation,
-//! secure delete, structured logging and localized text.
+//! System services: permissions, elevation, secure delete, structured logging
+//! and localized text.
 //!
-//! Nothing here depends on the UI. The window calls these functions when the
-//! features are wired in.
+//! Nothing here depends on the UI.
 
 pub mod elevation;
 pub mod job;
+// Translations are ready; the window still uses fixed English text.
+#[allow(dead_code)]
 pub mod localization;
 pub mod logging;
 pub mod permissions;

@@ -6,17 +6,21 @@ use std::path::PathBuf;
 
 use windows_reactor::*;
 
+use super::FileManager;
 use super::grid_view::LIMIT;
 use super::icons;
-use super::theme::{Palette, brush};
+use super::theme::{CONTROL_HEIGHT_MD, Palette, RADIUS_LG, RADIUS_SM, SPACE_SM, SPACE_XS, brush};
+use super::ui::{ellipsis, selectable_row, surface};
 use super::view::Context;
-use super::{FileManager, Message};
 use crate::fs::Entry;
 
-const GAP: f64 = 8.0;
-const INSET: f64 = 8.0;
+const GAP: f64 = SPACE_SM;
+const INSET: f64 = SPACE_SM;
 const COLUMN_WIDTH: f64 = 240.0;
-const ROW_HEIGHT: f64 = 28.0;
+/// A row fits inside the padding and the line of its column.
+const ROW_WIDTH: f64 = COLUMN_WIDTH - 2.0 * (SPACE_XS + 1.0);
+/// The width of a row inside its own padding.
+const CONTENT_WIDTH: f64 = ROW_WIDTH - 12.0;
 
 impl FileManager {
     /// The current folder as the first column, then one column per selected
@@ -73,13 +77,17 @@ impl FileManager {
             .iter()
             .map(|entry| self.miller_row(context, palette, entry, is_current))
             .collect();
-        ScrollViewer::new()
+        surface(RADIUS_LG, brush(palette.card), brush(palette.subtle_border))
             .width(COLUMN_WIDTH)
-            .horizontal_scroll_bar_visibility(ScrollBarVisibility::Disabled)
-            .content(StackPanel::new().spacing(2.0).keyed_children(rows))
+            .padding(Thickness::uniform(SPACE_XS))
+            .content(
+                ScrollViewer::new()
+                    .horizontal_scroll_bar_visibility(ScrollBarVisibility::Disabled)
+                    .content(StackPanel::new().spacing(2.0).keyed_children(rows)),
+            )
     }
 
-    /// One entry as a row. Folders end with "/". A selected row is highlighted;
+    /// One entry as a row. Folders end with a chevron. A selected row is highlighted;
     /// clicking sends the same press message as the other views.
     fn miller_row(
         &self,
@@ -89,37 +97,52 @@ impl FileManager {
         is_current: bool,
     ) -> KeyedView {
         let selected = self.selection.contains(&entry.path);
-        let label = if entry.is_dir {
-            format!("{}/", entry.name)
+        let chevron = if entry.is_dir {
+            icons::show(icons::CHEVRON_RIGHT, palette.text_tertiary, 12.0)
         } else {
-            entry.name.clone()
+            View::empty()
         };
-        let content = StackPanel::new()
-            .orientation(Orientation::Horizontal)
-            .spacing(8.0)
+        let content = Grid::new()
+            .width(CONTENT_WIDTH)
+            .columns([
+                GridLength::Pixel(24.0),
+                GridLength::STAR,
+                GridLength::Pixel(12.0),
+            ])
             .children((
-                icons::of_entry(entry, palette, self.store.get().colored_icons, 16.0),
-                TextBlock::new()
-                    .text(label)
-                    .text_trimming(TextTrimming::CharacterEllipsis)
+                Border::new()
+                    .horizontal_alignment(HorizontalAlignment::Left)
+                    .vertical_alignment(VerticalAlignment::Center)
+                    .content(icons::of_entry(
+                        entry,
+                        palette,
+                        self.store.get().colored_icons,
+                        16.0,
+                    )),
+                ellipsis()
+                    .grid_column(1)
+                    .text(entry.name.clone())
                     .vertical_alignment(VerticalAlignment::Center),
+                Border::new()
+                    .grid_column(2)
+                    .vertical_alignment(VerticalAlignment::Center)
+                    .content(chevron),
             ));
-        let sender = context.sender();
-        let path = entry.path.clone();
-        let row = Border::new()
-            .width(COLUMN_WIDTH - 2.0 * INSET)
-            .height(ROW_HEIGHT)
-            .padding(Thickness::xy(6.0, 4.0))
-            .corner_radius(CornerRadius::uniform(4.0))
-            .background(brush(if selected {
-                palette.active
-            } else {
-                Color::transparent()
-            }))
-            .on_pointer_pressed(move |pointer: PointerEventInfo| {
-                sender.send(Message::Pressed(path.clone(), pointer));
-            })
-            .content(content);
+        let row = selectable_row(
+            context,
+            palette,
+            selected,
+            entry.path.clone(),
+            ROW_WIDTH,
+            CONTROL_HEIGHT_MD,
+        )
+        .corner_radius(CornerRadius::uniform(RADIUS_SM))
+        .background(brush(if selected {
+            palette.accent_soft
+        } else {
+            Color::transparent()
+        }))
+        .content(content);
         // The current folder's rows and the columns' rows may share a path; the
         // prefix keeps their keys apart.
         let key = format!("{}:{}", is_current, entry.path.to_string_lossy());

@@ -82,8 +82,8 @@ impl FileManager {
 
     /// Runs a saved search: its text replaces the search box text.
     pub(super) fn start_saved_search(&mut self, name: &str, context: &ComponentContext<Self>) {
-        let Some(text) = super::search_saved::saved_text(&self.store.get().saved_searches, name)
-        else {
+        let saved = &self.store.get().saved_searches;
+        let Some(text) = saved.find(name).map(|item| item.text.clone()) else {
             self.error = Some(format!("No saved search named \"{name}\""));
             return;
         };
@@ -155,7 +155,7 @@ impl FileManager {
         self.generation += 1;
         self.loading = false;
         self.entries = Arc::default();
-        self.selection.clear();
+        Arc::make_mut(&mut self.selection).clear();
         self.error = None;
         self.search = Some(Search {
             text,
@@ -203,7 +203,7 @@ impl FileManager {
     pub(super) fn end_search(&mut self, context: &ComponentContext<Self>) {
         if self.search.take().is_some() {
             self.entries = Arc::default();
-            self.selection.clear();
+            Arc::make_mut(&mut self.selection).clear();
             self.apply_filter();
             self.reload(context);
         }

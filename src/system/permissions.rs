@@ -85,6 +85,8 @@ pub struct Attributes {
 }
 
 /// Rights that an allow entry can give.
+// Access list editing is ready but the window only toggles read-only.
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Rights {
     Read,
@@ -110,10 +112,16 @@ pub enum Change {
     /// Sets or clears the read-only flag.
     ReadOnly(bool),
     /// Sets or clears the hidden flag.
+    // Not offered by the window yet.
+    #[cfg_attr(not(test), allow(dead_code))]
     Hidden(bool),
     /// Adds an explicit allow entry for an account, such as `Everyone` or `DOMAIN\user`.
+    // Not offered by the window yet.
+    #[cfg_attr(not(test), allow(dead_code))]
     Allow { trustee: String, rights: Rights },
     /// Removes the explicit allow entries of an account. Fails if there are none.
+    // Not offered by the window yet.
+    #[cfg_attr(not(test), allow(dead_code))]
     RemoveAllow { trustee: String },
 }
 

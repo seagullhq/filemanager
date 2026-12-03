@@ -47,6 +47,8 @@ pub struct HostKeyInfo {
     pub algorithm: String,
     /// The SHA-256 fingerprint, as `SHA256:...`.
     pub fingerprint: String,
+    // Needed by `trust_host_key`; the window cannot accept new host keys yet.
+    #[allow(dead_code)]
     key: PublicKey,
 }
 
@@ -64,6 +66,8 @@ impl HostKeyInfo {
 
 /// Records a confirmed key in the known hosts file. Only call this after the
 /// user has accepted the fingerprint.
+// The window cannot accept new host keys yet.
+#[allow(dead_code)]
 pub fn trust_host_key(info: &HostKeyInfo, known_hosts_file: &Path) -> Result<(), RemoteError> {
     known_hosts::learn_known_hosts_path(&info.host, info.port, &info.key, known_hosts_file)
         .map_err(|e| RemoteError::Failed(format!("Cannot update the known hosts file: {e}")))

@@ -5,6 +5,8 @@
 //! through a callback and check a [`CancelToken`] between chunks.
 
 pub mod browse;
+// Cloud sync folder detection is ready but not shown by the window.
+#[allow(dead_code)]
 pub mod cloud;
 pub mod creds;
 pub mod ftp;
@@ -20,11 +22,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 
-#[allow(unused_imports)]
-pub use creds::{Secret, StoredCredential};
 pub use sftp::HostKeyInfo;
-#[allow(unused_imports)]
-pub use uri::{ParsedUri, RemoteUri, Scheme, UriError};
+pub use uri::{ParsedUri, Scheme};
 
 /// The size of the chunks used by transfers.
 pub const CHUNK_SIZE: usize = 64 * 1024;
@@ -146,7 +145,11 @@ pub struct RemoteEntry {
     pub is_dir: bool,
     /// A symbolic link. Its target is not followed.
     pub is_link: bool,
+    // The remote panel does not show sizes or dates yet.
+    #[allow(dead_code)]
     pub size: u64,
+    // The remote panel does not show sizes or dates yet.
+    #[allow(dead_code)]
     pub modified: Option<SystemTime>,
 }
 
@@ -211,6 +214,8 @@ impl From<io::Error> for RemoteError {
 /// [`RemoteError::AlreadyExists`]. A cancelled transfer removes its partial
 /// target.
 pub trait RemoteBackend: Send {
+    // For a connection security indicator, not shown yet.
+    #[allow(dead_code)]
     fn security(&self) -> Security;
 
     /// Lists the items of a folder, without `.` and `..`.

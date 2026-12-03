@@ -1,4 +1,4 @@
-//! System icons and thumbnails as PNG images.
+//! System thumbnails as PNG images.
 
 use std::path::Path;
 
@@ -8,9 +8,11 @@ use windows::Win32::Graphics::Gdi::{
     BITMAP, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DeleteObject, GetDC, GetDIBits,
     GetObjectW, HBITMAP, ReleaseDC,
 };
+#[cfg(test)]
+use windows::Win32::UI::Shell::SIIGBF_ICONONLY;
 use windows::Win32::UI::Shell::{
-    IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF, SIIGBF_ICONONLY,
-    SIIGBF_RESIZETOFIT, SIIGBF_THUMBNAILONLY,
+    IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF, SIIGBF_RESIZETOFIT,
+    SIIGBF_THUMBNAILONLY,
 };
 use windows::core::PCWSTR;
 
@@ -33,13 +35,14 @@ impl Drop for Bitmap {
 
 /// The icon of an existing file, folder or drive, as a PNG that fits in a square
 /// of `size` pixels.
+#[cfg(test)]
 pub fn icon(path: &Path, size: u32) -> Result<Vec<u8>> {
     render(path, size, SIIGBF_ICONONLY)
 }
 
 /// The thumbnail of an existing item as a PNG that fits in a square of `size`
 /// pixels, keeping its proportions. Fails if the system has no thumbnail for it;
-/// show the [`icon`] then.
+/// show an icon then.
 pub fn thumbnail(path: &Path, size: u32) -> Result<Vec<u8>> {
     render(path, size, SIIGBF_THUMBNAILONLY)
 }

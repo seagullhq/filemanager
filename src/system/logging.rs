@@ -14,8 +14,9 @@ use serde_json::{Map, Value, json};
 /// How serious an entry is. Entries below the logger's minimum are dropped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Level {
-    Debug,
     Info,
+    // Only the tests write warnings so far.
+    #[cfg_attr(not(test), allow(dead_code))]
     Warn,
     Error,
 }
@@ -23,7 +24,6 @@ pub enum Level {
 impl Level {
     fn name(self) -> &'static str {
         match self {
-            Level::Debug => "debug",
             Level::Info => "info",
             Level::Warn => "warn",
             Level::Error => "error",
@@ -71,14 +71,10 @@ impl Logger {
     }
 
     /// Drops entries below `level`. The default is `Info`.
+    #[cfg(test)]
     pub fn with_minimum(mut self, level: Level) -> Self {
         self.minimum = level;
         self
-    }
-
-    /// The file this logger writes.
-    pub fn path(&self) -> &Path {
-        &self.path
     }
 
     /// Writes one entry. `fields` are name and value pairs of text.

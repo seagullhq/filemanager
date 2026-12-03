@@ -30,6 +30,8 @@ const TIMEOUT: Duration = Duration::from_secs(20);
 /// An FTP connection, plain or with TLS.
 pub struct FtpBackend<T: TlsStream> {
     stream: ImplFtpStream<T>,
+    // Read by `RemoteBackend::security`, which the window does not call yet.
+    #[allow(dead_code)]
     security: Security,
 }
 

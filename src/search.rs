@@ -794,7 +794,6 @@ fn relative(path: &Path, root: &Path) -> String {
 }
 
 /// A named search text that the user keeps. The text is parsed again when it runs.
-#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedSearch {
     pub name: String,
@@ -803,18 +802,16 @@ pub struct SavedSearch {
 
 /// The saved searches, in the order the user made them. Serialises as a JSON
 /// array, so it can be stored as one settings value with `#[serde(default)]`.
-#[allow(dead_code)]
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct SavedSearches(Vec<SavedSearch>);
 
 impl SavedSearches {
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn items(&self) -> &[SavedSearch] {
         &self.0
     }
 
-    #[allow(dead_code)]
     pub fn find(&self, name: &str) -> Option<&SavedSearch> {
         self.0
             .iter()
@@ -823,7 +820,6 @@ impl SavedSearches {
 
     /// Adds a search. The name must be new (case does not matter) and the text
     /// must parse as a query.
-    #[allow(dead_code)]
     pub fn add(&mut self, name: &str, text: &str) -> Result<()> {
         let name = checked_name(name)?;
         if self.find(&name).is_some() {
@@ -838,7 +834,7 @@ impl SavedSearches {
     }
 
     /// Removes the search with this name (case does not matter).
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn remove(&mut self, name: &str) -> Result<()> {
         let index = self
             .0
@@ -851,7 +847,7 @@ impl SavedSearches {
 
     /// Gives a search a new name. The new name must not belong to another search.
     /// Changing only the letter case of its own name is allowed.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn rename(&mut self, name: &str, new_name: &str) -> Result<()> {
         let new_name = checked_name(new_name)?;
         let index = self
@@ -873,7 +869,6 @@ impl SavedSearches {
 }
 
 /// Trims a saved search name and refuses an empty one.
-#[allow(dead_code)]
 fn checked_name(name: &str) -> Result<String> {
     let name = name.trim();
     if name.is_empty() {

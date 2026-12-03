@@ -16,8 +16,9 @@ use crate::undo::{Step, Trash};
 const CHUNK: usize = 1024 * 1024;
 
 /// What the user can compare before answering a conflict.
-#[derive(Clone, Debug)]
+// Conflict details for the dialog, which shows only the target path so far.
 #[allow(dead_code)]
+#[derive(Clone, Debug)]
 pub struct ItemInfo {
     pub path: PathBuf,
     pub is_dir: bool,
@@ -38,8 +39,9 @@ impl ItemInfo {
 }
 
 #[derive(Clone, Debug)]
-#[allow(dead_code)]
 pub struct Conflict {
+    // The dialog does not show the source yet.
+    #[allow(dead_code)]
     pub source: ItemInfo,
     pub target: ItemInfo,
 }

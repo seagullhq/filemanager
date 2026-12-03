@@ -24,6 +24,8 @@ pub struct BinItem {
     pub deleted_at: i64,
     pub is_dir: bool,
     /// `None` for folders, and if the size cannot be read.
+    // Listed for completeness; the bin panel does not show sizes yet.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub size: Option<u64>,
 }
 

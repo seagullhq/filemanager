@@ -33,6 +33,8 @@ impl fmt::Debug for Secret {
 /// A saved user name and password.
 #[derive(Clone, Debug)]
 pub struct StoredCredential {
+    // Read by `save`, which the window does not call yet.
+    #[allow(dead_code)]
     pub user: String,
     pub password: Secret,
 }
@@ -51,6 +53,8 @@ pub fn target_name(uri: &RemoteUri) -> String {
 }
 
 /// Saves or replaces a credential.
+// The window only reads saved credentials so far.
+#[allow(dead_code)]
 pub fn save(target: &str, credential: &StoredCredential) -> Result<(), RemoteError> {
     platform::save(&format!("{PREFIX}{target}"), credential)
 }
@@ -61,6 +65,8 @@ pub fn load(target: &str) -> Result<Option<StoredCredential>, RemoteError> {
 }
 
 /// Removes a credential. Removing a missing one is not an error.
+// The window only reads saved credentials so far.
+#[allow(dead_code)]
 pub fn delete(target: &str) -> Result<(), RemoteError> {
     platform::delete(&format!("{PREFIX}{target}"))
 }
@@ -78,6 +84,8 @@ mod platform {
     use crate::remote::creds::Secret;
 
     /// The largest blob that Windows accepts for a generic credential.
+    // The window only reads saved credentials so far.
+    #[allow(dead_code)]
     const MAX_BLOB: usize = 2560;
 
     fn wide(text: &str) -> Vec<u16> {
@@ -90,6 +98,8 @@ mod platform {
         RemoteError::Failed(format!("{context} (Windows error {code})"))
     }
 
+    // The window only reads saved credentials so far.
+    #[allow(dead_code)]
     pub fn save(target: &str, credential: &StoredCredential) -> Result<(), RemoteError> {
         let blob = credential.password.expose().as_bytes();
         if blob.len() > MAX_BLOB {
@@ -178,6 +188,8 @@ mod platform {
         String::from_utf16_lossy(units)
     }
 
+    // The window only reads saved credentials so far.
+    #[allow(dead_code)]
     pub fn delete(target: &str) -> Result<(), RemoteError> {
         let target_w = wide(target);
         // SAFETY: `target_w` is a valid NUL-terminated string.

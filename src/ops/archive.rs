@@ -163,7 +163,7 @@ pub fn compress_as(
 /// Creates an archive of `format` inside the existing folder `destination`,
 /// holding the sources. The file name comes from the sources and is numbered
 /// if taken. Nothing is written if `destination` is not a folder.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn create_archive(
     sources: &[PathBuf],
     destination: &Path,
@@ -325,7 +325,7 @@ pub fn extract(archive: &Path, directory: &Path, control: &Control) -> Result<Pa
 /// Each name is a path inside the archive, such as `docs` or `docs/a.txt`.
 /// A picked folder brings in everything inside it. The folder is removed if
 /// extraction fails or nothing matches.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn extract_selected(
     archive: &Path,
     directory: &Path,

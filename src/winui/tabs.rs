@@ -1,6 +1,7 @@
 //! Tabs. The active tab lives in the fields of the window; the others are parked here.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use windows_reactor::ComponentContext;
 
@@ -14,7 +15,7 @@ pub struct Tab {
     pub current: PathBuf,
     back: Vec<PathBuf>,
     forward: Vec<PathBuf>,
-    selection: Selection,
+    selection: Arc<Selection>,
 }
 
 impl Tab {

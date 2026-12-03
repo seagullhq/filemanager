@@ -1,7 +1,7 @@
 //! Operations that change the file system. None of them overwrites an existing item.
 
 mod archive;
-#[allow(dead_code)]
+#[cfg(test)]
 mod archive_browse;
 #[cfg(test)]
 mod archive_tests;
@@ -17,18 +17,11 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
-#[allow(unused_imports)]
 pub use archive::is_archive;
-#[allow(unused_imports)]
-pub use archive::{ArchiveFormat, compress_as, extract_selected};
-#[allow(unused_imports)]
-pub use archive_browse::{ArchiveEntry, ArchiveListing, FolderItem, list_archive};
-#[allow(unused_imports)]
 pub use batch::{RenameRow, RenameRule, plan_renames};
 pub use control::Control;
 pub use queue::{Event, Job, JobId, Queue};
-#[allow(unused_imports)]
-pub use transfer::{Answer, Conflict, Decision, ItemInfo, Report, move_exact, remove_tree};
+pub use transfer::{Answer, Conflict, Decision, Report, move_exact, remove_tree};
 
 pub fn validate_name(name: &str) -> Result<()> {
     if name.is_empty() || name == "." || name == ".." {

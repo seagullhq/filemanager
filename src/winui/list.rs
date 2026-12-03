@@ -1,7 +1,8 @@
 //! The file list with its column headers. Only the rows on screen are built.
 
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::SystemTime;
 
 use windows_reactor::*;
@@ -21,10 +22,13 @@ pub(super) struct ColumnDrag {
 }
 
 use super::drop::Targets;
-use super::theme::{Palette, brush};
-use super::view::{Context, at};
+use super::theme::{
+    CONTROL_HEIGHT_LG, CONTROL_HEIGHT_MD, CONTROL_HEIGHT_SM, Palette, RADIUS_SM, brush,
+};
+use super::ui::{accent_mark, at, caption, edged, ellipsis, empty_state, rule, surface};
+use super::view::Context;
 use super::{FileManager, Message, icons};
-use crate::fs::{self, SortKey};
+use crate::fs::{self, DateStyle, SizeUnits, SortKey};
 use crate::settings::Settings;
 
 /// The space beside a row, and then beside its columns.
@@ -116,14 +120,36 @@ impl Column {
     }
 }
 
+/// The settings that decide how a row looks, small enough for the rows to keep.
+#[derive(Clone, Copy)]
+struct RowStyle {
+    relative_dates: bool,
+    date_style: DateStyle,
+    show_extensions: bool,
+    colored_icons: bool,
+    size_units: SizeUnits,
+    striped_rows: bool,
+}
+
+impl RowStyle {
+    fn new(settings: &Settings) -> Self {
+        Self {
+            relative_dates: settings.relative_dates,
+            date_style: settings.date_style,
+            show_extensions: settings.show_extensions,
+            colored_icons: settings.colored_icons,
+            size_units: settings.size_units,
+            striped_rows: settings.striped_rows,
+        }
+    }
+}
+
 /// A secondary column: smaller and dimmer than the name.
 fn cell(column: i32, text: String, alignment: HorizontalAlignment, palette: &Palette) -> View {
-    TextBlock::new()
+    caption(palette.muted)
         .grid_column(column)
         .vertical_alignment(VerticalAlignment::Center)
         .horizontal_alignment(alignment)
-        .font_size(12.0)
-        .foreground(brush(palette.muted))
         .max_lines(1)
         .text_trimming(TextTrimming::CharacterEllipsis)
         .text(text)
@@ -136,32 +162,51 @@ fn check_box(checked: bool, shown: bool, palette: &Palette) -> View {
         (
             palette.accent,
             palette.accent,
-            icons::show(icons::CHECK, palette.background, 12.0),
+            icons::show(icons::CHECK, palette.on_accent, 12.0),
         )
     } else {
         (Color::transparent(), palette.input, View::empty())
     };
-    Border::new()
+    surface(RADIUS_SM, brush(fill), brush(edge))
         .width(CHECK_SIZE)
         .height(CHECK_SIZE)
         .opacity(if shown { 1.0 } else { 0.0 })
         .vertical_alignment(VerticalAlignment::Center)
-        .corner_radius(CornerRadius::uniform(4.0))
-        .background(brush(fill))
-        .border_brush(brush(edge))
-        .border_thickness(Thickness::uniform(1.0))
         .content(mark)
 }
 
 impl FileManager {
+    /// What stands in place of the items when there are none to show.
+    pub(super) fn empty_listing(&self) -> Option<View> {
+        let (icon, title, hint) = if self.loading {
+            (icons::REFRESH, "Loading…", "Reading the folder.")
+        } else if !self.visible.is_empty() {
+            return None;
+        } else if !self.filter.is_empty() {
+            (
+                icons::SEARCH_X,
+                "No matching items",
+                "Press Ctrl+F to change the filter.",
+            )
+        } else {
+            let hint = if self.search.is_some() {
+                "Press Escape to end the search."
+            } else {
+                "Press Ctrl+Shift+N for a new folder, or Ctrl+V to paste."
+            };
+            (icons::FOLDER_OPEN, "This folder is empty", hint)
+        };
+        Some(empty_state(&self.palette(), icon, title, hint))
+    }
+
     pub(super) fn list(&self, context: &Context, width: f64) -> View {
-        let settings = self.store.get().clone();
+        let settings = self.store.get();
         let palette = self.palette();
         // The saved order, then the shown columns in that order.
         let columns: Vec<Column> = columns::normalize(&settings.column_order)
             .iter()
             .filter_map(|key| Column::from_id(key))
-            .filter(|column| column.shown(&settings))
+            .filter(|column| column.shown(settings))
             .collect();
         let check = settings.item_checkboxes;
         let first = i32::from(check);
@@ -169,8 +214,12 @@ impl FileManager {
         if check {
             tracks.push(GridLength::Pixel(CHECK_SIZE));
         }
-        tracks.extend(columns.iter().map(|column| column.width(&settings)));
-        let height = if settings.compact_rows { 26.0 } else { 34.0 };
+        tracks.extend(columns.iter().map(|column| column.width(settings)));
+        let height = if settings.compact_rows {
+            CONTROL_HEIGHT_SM
+        } else {
+            CONTROL_HEIGHT_LG
+        };
 
         let mut titles: Vec<KeyedView> = Vec::new();
         if check {
@@ -193,7 +242,15 @@ impl FileManager {
         }
         for (index, column) in columns.iter().enumerate() {
             let key = column.key();
-            let arrow = if settings.sort_key != key {
+            let sorted = settings.sort_key == key;
+            // Where the dragged column would land.
+            let target = self.column_drag.as_ref().is_some_and(|drag| {
+                drag.moved
+                    && !drag.grip
+                    && drag.key != column.id()
+                    && drag.over == Some(column.id())
+            });
+            let arrow = if !sorted {
                 View::empty()
             } else if settings.ascending {
                 icons::show(icons::CHEVRON_UP, palette.muted, 12.0)
@@ -209,7 +266,12 @@ impl FileManager {
                 column.title(),
                 Border::new()
                     .grid_column(first + index as i32)
-                    .background(brush(Color::transparent()))
+                    .corner_radius(CornerRadius::uniform(RADIUS_SM))
+                    .background(brush(if target {
+                        palette.accent_soft
+                    } else {
+                        Color::transparent()
+                    }))
                     .capture_pointer_on_press(true)
                     .on_pointer_pressed(move |pointer: PointerEventInfo| {
                         sender.send(Message::ColumnPress {
@@ -239,8 +301,16 @@ impl FileManager {
                             .children((
                                 TextBlock::new()
                                     .font_size(12.0)
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .foreground(brush(palette.muted))
+                                    .font_weight(if sorted {
+                                        FontWeight::SEMI_BOLD
+                                    } else {
+                                        FontWeight::MEDIUM
+                                    })
+                                    .foreground(brush(if sorted {
+                                        palette.foreground
+                                    } else {
+                                        palette.muted
+                                    }))
                                     .text(column.title()),
                                 arrow,
                             )),
@@ -256,7 +326,7 @@ impl FileManager {
                     Border::new()
                         .grid_column(first + index as i32)
                         .width(6.0)
-                        .height(32.0)
+                        .height(CONTROL_HEIGHT_MD)
                         .horizontal_alignment(HorizontalAlignment::Right)
                         .background(brush(Color::transparent()))
                         .capture_pointer_on_press(true)
@@ -275,17 +345,23 @@ impl FileManager {
                         })
                         .on_pointer_released(move |_: PointerEventInfo| {
                             grip_up.send(Message::ColumnRelease);
-                        }),
+                        })
+                        // A faint line shows where to take hold.
+                        .content(
+                            rule(palette.subtle_border)
+                                .width(1.0)
+                                .height(16.0)
+                                .horizontal_alignment(HorizontalAlignment::Right)
+                                .vertical_alignment(VerticalAlignment::Center),
+                        ),
                 ));
             }
         }
-        let header = Border::new()
-            .height(32.0)
+        let header = edged(palette.subtle_border, Thickness::new(0.0, 0.0, 0.0, 1.0))
+            .height(CONTROL_HEIGHT_MD)
             .width(width)
             .horizontal_alignment(HorizontalAlignment::Left)
             .padding(Thickness::xy(2.0 * INSET, 0.0))
-            .border_brush(brush(palette.border))
-            .border_thickness(Thickness::new(0.0, 0.0, 0.0, 1.0))
             .content(
                 Grid::new()
                     .columns(tracks.clone())
@@ -294,20 +370,17 @@ impl FileManager {
             );
 
         let entries = self.entries.clone();
-        let visible = Arc::new(self.visible.clone());
-        let selected: HashSet<_> = self.selected().into_iter().collect();
+        let visible = self.visible.clone();
+        // Only listed rows ask, and what is filtered out is never selected.
+        let selected = self.selection.clone();
         // Items that were cut look faded until they are pasted.
-        let cut: HashSet<_> = visible
-            .iter()
-            .map(|&index| &entries[index].path)
-            .filter(|path| self.clipboard.is_cut(path))
-            .cloned()
-            .collect();
+        let cut: HashSet<PathBuf> = self.clipboard.cut_paths().iter().cloned().collect();
+        let style = RowStyle::new(settings);
         let hovered = self.hovered.clone();
         let targets = Targets::new(context);
         let lead = self.selection.lead().map(|path| path.to_path_buf());
         let focus = self.row_focus.clone();
-        let sizes = Arc::new(self.sizes.known.clone());
+        let sizes = self.sizes.known.clone();
         let sender = context.sender();
         let key_entries = entries.clone();
         let key_visible = visible.clone();
@@ -326,10 +399,8 @@ impl FileManager {
                 let over = hovered.as_ref() == Some(&entry.path);
                 let faded = entry.is_hidden || cut.contains(&entry.path);
                 let date = |time: Option<SystemTime>| {
-                    time.map(|time| {
-                        fs::format_date(time, settings.relative_dates, settings.date_style)
-                    })
-                    .unwrap_or_default()
+                    time.map(|time| fs::format_date(time, style.relative_dates, style.date_style))
+                        .unwrap_or_default()
                 };
                 let mut cells: Vec<KeyedView> = Vec::new();
                 if check {
@@ -347,7 +418,7 @@ impl FileManager {
                     let side = column.alignment();
                     let view = match column {
                         Column::Name => {
-                            let name = fs::display_name(entry, settings.show_extensions);
+                            let name = fs::display_name(entry, style.show_extensions);
                             Grid::new()
                                 .grid_column(position)
                                 .opacity(if faded { 0.55 } else { 1.0 })
@@ -359,14 +430,12 @@ impl FileManager {
                                         .content(icons::of_entry(
                                             entry,
                                             &palette,
-                                            settings.colored_icons,
+                                            style.colored_icons,
                                             16.0,
                                         )),
-                                    TextBlock::new()
+                                    ellipsis()
                                         .grid_column(1)
                                         .vertical_alignment(VerticalAlignment::Center)
-                                        .max_lines(1)
-                                        .text_trimming(TextTrimming::CharacterEllipsis)
                                         .text(name.to_string()),
                                 ))
                         }
@@ -375,10 +444,8 @@ impl FileManager {
                         Column::Modified => cell(position, date(entry.modified), side, &palette),
                         Column::Size => {
                             let size = match sizes.get(&entry.path) {
-                                _ if !entry.is_dir => {
-                                    fs::format_size(entry.size, settings.size_units)
-                                }
-                                Some(Some(bytes)) => fs::format_size(*bytes, settings.size_units),
+                                _ if !entry.is_dir => fs::format_size(entry.size, style.size_units),
+                                Some(Some(bytes)) => fs::format_size(*bytes, style.size_units),
                                 Some(None) => "…".into(),
                                 None => String::new(),
                             };
@@ -389,8 +456,8 @@ impl FileManager {
                 }
                 // The coloured part is inset from the edges and rounded.
                 let fill = if chosen {
-                    palette.active
-                } else if over || (settings.striped_rows && index % 2 == 1) {
+                    palette.accent_soft
+                } else if over || (style.striped_rows && index % 2 == 1) {
                     palette.hover
                 } else {
                     Color::transparent()
@@ -400,13 +467,14 @@ impl FileManager {
                 } else {
                     Color::transparent()
                 };
-                let pressed = entry.path.clone();
+                // One copy of the path, shared by the handlers of the row.
+                let pressed: Rc<Path> = entry.path.as_path().into();
                 let press_sender = sender.clone();
-                let entered = entry.path.clone();
+                let entered = pressed.clone();
                 let enter_sender = sender.clone();
-                let left = entry.path.clone();
+                let left = pressed.clone();
                 let leave_sender = sender.clone();
-                let released = entry.path.clone();
+                let released = pressed.clone();
                 let release_sender = sender.clone();
                 let move_sender = sender.clone();
                 // Holds the keyboard on the lead row and scrolls it into view.
@@ -429,16 +497,16 @@ impl FileManager {
                     // Transparent, so that presses beside the text count too.
                     .background(brush(Color::transparent()))
                     .on_pointer_pressed(move |pointer: PointerEventInfo| {
-                        press_sender.send(Message::Pressed(pressed.clone(), pointer));
+                        press_sender.send(Message::Pressed(pressed.to_path_buf(), pointer));
                     })
                     .on_pointer_entered(move |_: PointerEventInfo| {
-                        enter_sender.send(Message::Hover(entered.clone()));
+                        enter_sender.send(Message::Hover(entered.to_path_buf()));
                     })
                     .on_pointer_exited(move |_: PointerEventInfo| {
-                        leave_sender.send(Message::Unhover(left.clone()));
+                        leave_sender.send(Message::Unhover(left.to_path_buf()));
                     })
                     .on_pointer_released(move |_: PointerEventInfo| {
-                        release_sender.send(Message::Released(released.clone()));
+                        release_sender.send(Message::Released(released.to_path_buf()));
                     })
                     .on_pointer_moved(move |pointer: PointerEventInfo| {
                         if pointer.is_left_button_pressed {
@@ -447,17 +515,12 @@ impl FileManager {
                     })
                     .content(
                         Border::new()
-                            .corner_radius(CornerRadius::uniform(4.0))
+                            .corner_radius(CornerRadius::uniform(RADIUS_SM))
                             .background(brush(fill))
                             .content(
                                 Grid::new().children((
-                                    Border::new()
-                                        .width(3.0)
-                                        .height(height - 18.0)
-                                        .corner_radius(CornerRadius::uniform(1.5))
-                                        .horizontal_alignment(HorizontalAlignment::Left)
-                                        .vertical_alignment(VerticalAlignment::Center)
-                                        .background(brush(pill)),
+                                    accent_mark(16.0, pill)
+                                        .horizontal_alignment(HorizontalAlignment::Left),
                                     Grid::new()
                                         .columns(tracks.clone())
                                         .column_spacing(GAP)
@@ -475,30 +538,8 @@ impl FileManager {
                 }
             },
         );
-        let empty = if self.loading {
-            Some((icons::REFRESH, "Loading…"))
-        } else if !self.visible.is_empty() {
-            None
-        } else if !self.filter.is_empty() {
-            Some((icons::SEARCH_X, "No matching items"))
-        } else {
-            Some((icons::FOLDER_OPEN, "This folder is empty"))
-        };
-        let empty = match empty {
-            Some((icon, title)) => Border::new().grid_row(1).content(
-                StackPanel::new()
-                    .spacing(12.0)
-                    .horizontal_alignment(HorizontalAlignment::Center)
-                    .margin(Thickness::new(0.0, 80.0, 0.0, 0.0))
-                    .children((
-                        Border::new()
-                            .horizontal_alignment(HorizontalAlignment::Center)
-                            .content(icons::show(icon, self.palette().muted, 32.0)),
-                        TextBlock::new()
-                            .font_weight(FontWeight::SEMI_BOLD)
-                            .text(title),
-                    )),
-            ),
+        let empty = match self.empty_listing() {
+            Some(empty) => Border::new().grid_row(1).content(empty),
             None => at(1, View::empty()),
         };
         let sender = context.sender();

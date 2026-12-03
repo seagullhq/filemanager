@@ -11,8 +11,9 @@ use std::time::Duration;
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use windows_reactor::*;
 
-use super::theme::brush;
-use super::view::{Context, button, ghost};
+use super::theme::{RADIUS_LG, SPACE_MD, SPACE_SM, SPACE_XS, brush};
+use super::ui::{button, caption, edged, ellipsis, ghost, surface};
+use super::view::Context;
 use super::{FileManager, Message, icons};
 use crate::details;
 use crate::fs;
@@ -54,7 +55,7 @@ pub enum AudioAction {
 /// Dropping this cancels the counting.
 #[derive(Default)]
 pub struct Sizes {
-    pub known: HashMap<PathBuf, Option<u64>>,
+    pub known: Arc<HashMap<PathBuf, Option<u64>>>,
     pub generation: u64,
     cancelled: Arc<AtomicBool>,
 }
@@ -63,7 +64,7 @@ impl Sizes {
     pub fn forget(&mut self) {
         self.cancelled.store(true, Ordering::Relaxed);
         self.cancelled = Arc::default();
-        self.known.clear();
+        self.known = Arc::default();
         self.generation += 1;
     }
 }
@@ -145,8 +146,7 @@ impl FileManager {
         if folders.is_empty() || fs::is_home_page(&self.current) {
             return;
         }
-        self.sizes
-            .known
+        Arc::make_mut(&mut self.sizes.known)
             .extend(folders.iter().map(|path| (path.clone(), None)));
         let (sender, counted) = channel();
         let cancelled = self.sizes.cancelled.clone();
@@ -217,7 +217,8 @@ impl FileManager {
             let label = path.file_name().unwrap_or_default().to_string_lossy();
             let target = path.clone();
             KeyedView::new(
-                path.display().to_string(),
+                // Made anew for each theme: the colours of a button do not follow.
+                format!("{} {}", path.display(), palette.dark),
                 ghost(&palette)
                     .on_click(context.callback(move |()| Message::Go(target.clone())))
                     .content(label.into_owned()),
@@ -229,8 +230,8 @@ impl FileManager {
             .content(
                 StackPanel::new()
                     .orientation(Orientation::Horizontal)
-                    .spacing(4.0)
-                    .margin(Thickness::xy(8.0, 4.0))
+                    .spacing(SPACE_XS)
+                    .margin(Thickness::xy(SPACE_SM, SPACE_XS))
                     .keyed_children(items),
             )
     }
@@ -317,7 +318,7 @@ impl FileManager {
             };
             StackPanel::new()
                 .orientation(Orientation::Horizontal)
-                .spacing(6.0)
+                .spacing(SPACE_SM)
                 .children((
                     TextBlock::new()
                         .vertical_alignment(VerticalAlignment::Center)
@@ -327,7 +328,7 @@ impl FileManager {
         };
         let fields = StackPanel::new()
             .orientation(Orientation::Horizontal)
-            .spacing(12.0)
+            .spacing(SPACE_MD)
             .children((
                 field("Name", &batch.pattern, BatchField::Pattern),
                 field("Find", &batch.find, BatchField::Find),
@@ -343,28 +344,27 @@ impl FileManager {
                     Some(problem) => (format!("{old}  →  {}: {problem}", row.name), palette.red),
                     None => (format!("{old}  →  {}", row.name), palette.muted),
                 };
-                KeyedView::new(
-                    index,
-                    TextBlock::new()
-                        .font_size(12.0)
-                        .foreground(brush(color))
-                        .text(text),
-                )
+                KeyedView::new(index, caption(color).text(text))
             });
         let summary = if broken > 0 {
             format!("{broken} of {count} names cannot be used.")
         } else {
             format!("Rename {count} items. Extensions are kept.")
         };
-        StackPanel::new()
-            .spacing(6.0)
-            .margin(Thickness::xy(12.0, 8.0))
-            .children((
+        surface(
+            RADIUS_LG,
+            brush(palette.surface),
+            brush(palette.subtle_border),
+        )
+        .margin(Thickness::xy(SPACE_MD, SPACE_SM))
+        .padding(Thickness::xy(SPACE_MD, SPACE_SM))
+        .content(
+            StackPanel::new().spacing(SPACE_SM).children((
                 fields,
                 StackPanel::new().keyed_children(preview),
                 StackPanel::new()
                     .orientation(Orientation::Horizontal)
-                    .spacing(8.0)
+                    .spacing(SPACE_SM)
                     .children((
                         TextBlock::new()
                             .vertical_alignment(VerticalAlignment::Center)
@@ -372,7 +372,8 @@ impl FileManager {
                         button(context, "Rename all", broken == 0, || Message::ApplyBatch),
                         button(context, "Cancel", true, || Message::CancelName),
                     )),
-            ))
+            )),
+        )
     }
 
     pub(super) fn play_audio(&mut self, path: PathBuf, context: &ComponentContext<Self>) {
@@ -428,7 +429,7 @@ impl FileManager {
                 let external = path.clone();
                 StackPanel::new()
                     .orientation(Orientation::Horizontal)
-                    .spacing(8.0)
+                    .spacing(SPACE_SM)
                     .children((
                         TextBlock::new()
                             .vertical_alignment(VerticalAlignment::Center)
@@ -448,7 +449,7 @@ impl FileManager {
                 };
                 StackPanel::new()
                     .orientation(Orientation::Horizontal)
-                    .spacing(4.0)
+                    .spacing(SPACE_XS)
                     .children((
                         control("−10 s", AudioAction::Back),
                         control(
@@ -458,7 +459,7 @@ impl FileManager {
                         control("+10 s", AudioAction::Forward),
                         TextBlock::new()
                             .vertical_alignment(VerticalAlignment::Center)
-                            .margin(Thickness::xy(8.0, 0.0))
+                            .margin(Thickness::xy(SPACE_SM, 0.0))
                             .text(time),
                         control("−", AudioAction::Quieter),
                         TextBlock::new()
@@ -468,22 +469,18 @@ impl FileManager {
                     ))
             }
         };
-        Border::new()
-            .padding(Thickness::xy(12.0, 4.0))
-            .background(brush(palette.secondary))
-            .border_brush(brush(palette.border))
-            .border_thickness(Thickness::new(0.0, 1.0, 0.0, 0.0))
+        edged(palette.subtle_border, Thickness::new(0.0, 1.0, 0.0, 0.0))
+            .padding(Thickness::xy(SPACE_MD, SPACE_XS))
+            .background(brush(palette.surface))
             .content(
                 StackPanel::new()
                     .orientation(Orientation::Horizontal)
-                    .spacing(12.0)
+                    .spacing(SPACE_MD)
                     .children((
                         icons::show(icons::MUSIC, palette.accent, 16.0),
-                        TextBlock::new()
+                        ellipsis()
                             .width(220.0)
                             .vertical_alignment(VerticalAlignment::Center)
-                            .max_lines(1)
-                            .text_trimming(TextTrimming::CharacterEllipsis)
                             .text(name.into_owned()),
                         status,
                         control("Stop", AudioAction::Stop),

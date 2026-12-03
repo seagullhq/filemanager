@@ -42,11 +42,12 @@ CREATE VIRTUAL TABLE IF NOT EXISTS names USING fts5(
 );
 ";
 
-/// Matches `path` equal to ?1 or starting with ?2 (a LIKE pattern escaped with '^').
 /// Bumped when the schema changes; an older index is dropped and built again.
 const VERSION: i64 = 3;
 
-const UNDER: &str = "(path = ?1 OR path LIKE ?2 ESCAPE '^')";
+/// Matches `path` equal to ?1 or inside the range ?2..?3 of its descendants
+/// (see `under`). Unlike LIKE, a range uses the index on `path`.
+const UNDER: &str = "(path = ?1 OR (path >= ?2 AND path < ?3))";
 
 const COLUMNS: &str = "path, name, is_dir, is_link, size, modified, created, attributes";
 
